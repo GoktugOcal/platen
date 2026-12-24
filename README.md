@@ -3,13 +3,21 @@
 [![CI](https://github.com/GoktugOcal/platen/actions/workflows/ci.yml/badge.svg)](https://github.com/GoktugOcal/platen/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-A self-hosted print & scan manager. Platen adds a web UI, a job log, and (later) users,
-statistics and document routing on top of **CUPS** and **SANE**. It does not ship its own
-printer drivers or protocol code.
+A self-hosted print & scan manager. Platen adds a web UI, users, a job log, statistics and
+document routing (email, Paperless-ngx) on top of **CUPS** and **SANE**, in one container
+that runs comfortably on a Raspberry Pi. It does not ship its own printer drivers or
+protocol code.
 
-> **Status: v0.4 in development** (last release v0.3). Multiple users, printing and scanning to PDF, scan-to-email,
-> Paperless-ngx upload, printing Office documents (optional), a job log, a usage dashboard
-> with toner history, and page quotas. OCR is on the roadmap.
+> **Status: v0.4.** Multiple users, printing (including Office documents) and scanning to
+> PDF, scan-to-email, Paperless-ngx upload, automatic printer and scanner discovery, a job
+> log, a usage dashboard with toner history, and page quotas. See [CHANGELOG.md](CHANGELOG.md)
+> and [ROADMAP.md](ROADMAP.md).
+
+| Print | Scan | Statistics (dark theme) |
+|---|---|---|
+| ![Print page](docs/screenshots/print.png) | ![Scanning page by page](docs/screenshots/scan.png) | ![Statistics dashboard](docs/screenshots/stats-dark.png) |
+| **Job log** | **Devices (dark theme)** | |
+| ![Job log](docs/screenshots/jobs.png) | ![Devices](docs/screenshots/devices-dark.png) | |
 
 ## What it does
 
@@ -44,8 +52,22 @@ printer drivers or protocol code.
 ## Quick start
 
 ```bash
-cp .env.example .env      # set your printer/scanner and a password
-docker compose up -d --build
+curl -O https://raw.githubusercontent.com/GoktugOcal/platen/main/compose.yaml
+docker compose up -d
+```
+
+Printers and scanners on the network are found automatically. To print Office documents,
+use the `-office` image: `PLATEN_IMAGE=ghcr.io/goktugocal/platen:latest-office docker compose up -d`
+(or put `PLATEN_IMAGE=...` in a `.env` file next to `compose.yaml`, together with any other
+settings from [.env.example](.env.example)).
+
+To build from source instead: clone the repository and run `docker compose up -d --build`
+(add `PLATEN_OFFICE=true` to `.env` for Office support).
+
+**Just looking?** Try it with simulated devices, nothing is printed:
+```bash
+curl -O https://raw.githubusercontent.com/GoktugOcal/platen/main/compose.demo.yaml
+docker compose -f compose.demo.yaml up -d    # http://localhost:8632, admin / demo-password
 ```
 
 Open `http://<host>:8631`. On first start you are asked to create the admin account,
@@ -53,8 +75,11 @@ unless `PLATEN_PASSWORD` is set, in which case an admin `admin` is created with 
 Do this right away: until the first admin exists, anyone who can reach the port could create it.
 
 Runs on `arm64` (tested on a Raspberry Pi with Ubuntu 24.04) and `amd64`; CI runs the
-tests on both. Prebuilt multi-arch images are published to
-`ghcr.io/goktugocal/platen` (`edge` follows `main`, version tags for releases).
+tests on both. Images on `ghcr.io/goktugocal/platen`: `latest` and `X.Y.Z` for releases,
+`edge` for the `main` branch, each also as `-office` (adds LibreOffice, about 390 MB).
+
+Upgrade with `docker compose pull && docker compose up -d`. Your data lives in the
+`platen-data` volume and is migrated automatically.
 
 ## Configuration
 

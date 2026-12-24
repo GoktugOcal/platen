@@ -6,9 +6,12 @@ services:
       args:
         # true = bundle LibreOffice for printing Office documents (about +390 MB)
         PLATEN_OFFICE: ${PLATEN_OFFICE:-false}
-    image: platen:latest
+    # Published multi-arch image. For printing Office documents use the -office variant:
+    #   PLATEN_IMAGE=ghcr.io/goktugocal/platen:latest-office
+    # To build locally instead: docker compose up -d --build  (PLATEN_OFFICE=true for Office)
+    image: ${PLATEN_IMAGE:-ghcr.io/goktugocal/platen:latest}
     container_name: platen
-    # Host networking lets CUPS and sane-airscan find printers/scanners via mDNS.
+    # Host networking lets Platen find printers and scanners via mDNS (multicast).
     # The bundled CUPS listens only on a unix socket, so host port 631 stays free.
     network_mode: host
     restart: unless-stopped
@@ -20,8 +23,6 @@ services:
       TZ: ${TZ:-UTC}
     volumes:
       - platen-data:/data
-      # D-Bus is used to reach the host's avahi-daemon for mDNS discovery.
-      - /run/dbus:/run/dbus
 
 volumes:
   platen-data:

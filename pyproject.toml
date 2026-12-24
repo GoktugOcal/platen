@@ -1,6 +1,6 @@
 [project]
 name = "platen"
-version = "0.3.0"
+version = "0.4.0"
 description = "Self-hosted print & scan manager: CUPS and SANE behind one web UI with a job log."
 readme = "README.md"
 license = "Apache-2.0"

@@ -211,7 +211,7 @@ class Services:
             except OSError as exc:
                 messages.append(f"Could not update the scanner config: {exc}")
 
-        if not wanted and (st.discover_printers or not st.printer_entries()):
+        if not wanted and not await asyncio.to_thread(self.printers.list_printers):
             messages.append("No printers found. Make sure the printer supports IPP Everywhere "
                             "/ AirPrint and is on the same network, or set PLATEN_PRINTERS.")
         self.last_discovery = {"printers": len(found.printers), "scanners": len(found.scanners),

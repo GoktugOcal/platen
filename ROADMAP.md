@@ -1,6 +1,6 @@
 # Platen roadmap
 
-Last updated: 2026-11-23. Based on the competitor review (cups-web, scanservjs,
+Last updated: 2026-12-24. Based on the competitor review (cups-web, scanservjs,
 openwebprint, rPrint, PaperCut Mobility Print).
 
 **Direction:** close the everyday gaps first (scanning and printing depth, easy install),
@@ -25,19 +25,7 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 | v0.1 | Single container (CUPS + SANE + FastAPI), scan to PDF, upload to print, job log |
 | v0.2 | Local users and roles, scan-to-email, Paperless-ngx, Office files via Gotenberg, optional Postgres |
 | v0.3 | Statistics dashboard, toner history, page quotas, remote access through any proxy or tunnel, Apache-2.0 |
-
-## v0.4: Polish and ship (in progress)
-Goal: easy to install and trust.
-
-| Item | Effort | Notes |
-|---|---|---|
-| shadcn-style UI with left sidebar and light/dark theme | done | |
-| Own mDNS discovery (zeroconf), works under AppArmor | done | |
-| Public GitHub repo, CI (tests on amd64 and arm64), multi-arch image on GHCR | done | standard and `-office` images |
-| Office printing with LibreOffice bundled in Platen (`-office` image), replaces the Gotenberg sidecar | done | |
-| Releases + CHANGELOG, screenshots in README, `compose.demo.yaml` (simulated devices) | S | |
-| Security hardening: cross-site request blocking (Fetch Metadata / Origin), rate limits, early upload size check, strict CSP and security headers | done | |
-| `.env` cleanup on the Pi (rely on discovery) | done | |
+| v0.4 | New UI, own mDNS discovery, published multi-arch images and CI, LibreOffice inside Platen, security hardening, demo compose |
 
 ## v0.5: Scanning depth
 Goal: match scanservjs on scanning while keeping Platen's routing.

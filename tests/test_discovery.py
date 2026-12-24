@@ -127,3 +127,15 @@ def test_scanner_survives_a_missed_discovery_run(tmp_path, printers, scanners):
         asyncio.run(services.sync_devices())
         assert "192.168.1.80:8080/eSCL" in (sane / "airscan.conf").read_text()
         assert "HP_LaserJet_MFP_M234dw" in printers.printers
+
+
+def test_no_printers_warning_only_when_there_are_none(tmp_path, printers, scanners):
+    app, _ = _app(tmp_path, printers, scanners, FakeDiscoverer([]))
+    with TestClient(app) as c:
+        login(c)
+        services = app.state.services
+        # Nothing found this round, but a printer queue already exists: no warning.
+        assert asyncio.run(services.sync_devices()) == []
+        printers.printers.clear()
+        messages = asyncio.run(services.sync_devices())
+        assert any("No printers found" in m for m in messages)

@@ -1,0 +1,17 @@
+# Try Platen without a printer or scanner: simulated devices, nothing is printed.
+#   docker compose -f compose.demo.yaml up -d
+# Then open http://localhost:8632 and log in as admin / demo-password
+services:
+  platen-demo:
+    image: ${PLATEN_IMAGE:-ghcr.io/goktugocal/platen:latest}
+    container_name: platen-demo
+    environment:
+      PLATEN_BACKEND: fake
+      PLATEN_PASSWORD: demo-password
+    ports:
+      - "8632:8631"
+    volumes:
+      - platen-demo-data:/data
+
+volumes:
+  platen-demo-data:
