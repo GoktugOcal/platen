@@ -158,8 +158,8 @@ class RateLimiter:
 
 # Writes that upload files, drive a device or start a job.
 HEAVY_ROUTES = re.compile(
-    r"^/(api/)?(print|scan|scan/[^/]+/(pages|feeder|finish|pages/[^/]+/rescan)"
-    r"|scan/presets/[^/]+/start"
+    r"^/(api/)?(print|print/[^/]+/submit|scan|scan/[^/]+/(pages|feeder|finish|pages/[^/]+/rescan)"
+    r"|scan/presets/[^/]+/start|jobs/[^/]+/(reprint|release)"
     r"|jobs/[^/]+/deliveries/[^/]+/retry|printers/sync)$"
     r"|^/devices/refresh$"
 )

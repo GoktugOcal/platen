@@ -5,6 +5,9 @@ from .printers import (
     PrinterBackend,
     PrinterError,
     PrinterInfo,
+    PrintCaps,
+    media_label,
+    media_size_mm,
 )
 from .scanners import (
     PAPER_SIZES,
@@ -28,6 +31,9 @@ __all__ = [
     "PrinterBackend",
     "PrinterError",
     "PrinterInfo",
+    "PrintCaps",
+    "media_label",
+    "media_size_mm",
     "SaneScannerBackend",
     "ScannerBackend",
     "ScannerCaps",

@@ -2,6 +2,20 @@
 <span class="status status-{{ value }}">{{ value }}</span>
 {%- endmacro %}
 
+{% macro print_summary(p) -%}
+{%- set parts = [] -%}
+{%- if p.copies and p.copies > 1 and p.hold is defined %}{% set _ = parts.append(p.copies ~ " copies") %}{% endif -%}
+{%- set _ = parts.append(DUPLEX_OPTIONS.get(p.duplex or "one-sided", "")) -%}
+{%- if p.color_mode %}{% set _ = parts.append(COLOR_OPTIONS.get(p.color_mode, p.color_mode)) %}{% endif -%}
+{%- if p.media %}{% set _ = parts.append(media_label(p.media)) %}{% endif -%}
+{%- if p.orientation %}{% set _ = parts.append(ORIENTATION_OPTIONS.get(p.orientation, p.orientation)) %}{% endif -%}
+{%- if p.scaling %}{% set _ = parts.append(SCALING_OPTIONS.get(p.scaling, p.scaling)) %}{% endif -%}
+{%- if p.number_up and p.number_up > 1 %}{% set _ = parts.append(p.number_up ~ " per sheet") %}{% endif -%}
+{%- if p.print_quality %}{% set _ = parts.append(QUALITY_OPTIONS.get(p.print_quality, p.print_quality) ~ " quality") %}{% endif -%}
+{%- if p.hold is defined and p.hold %}{% set _ = parts.append("held for release") %}{% endif -%}
+{{ parts | join(", ") }}
+{%- endmacro %}
+
 {% macro jobs_table(jobs, show_user=False) -%}
 <div class="table-wrap">
 <table>
@@ -20,13 +34,13 @@
       <td class="num">{{ job.pages if job.pages is not none else "" }}{% if job.kind == "print" and job.copies > 1 %} × {{ job.copies }}{% endif %}</td>
       <td class="muted wrap opts">
         {%- if job.kind == "print" -%}
-          {{ DUPLEX_OPTIONS.get(job.duplex, "") }}{% if job.color_mode %}, {{ COLOR_OPTIONS.get(job.color_mode) }}{% endif %}
+          {{ print_summary(job) }}
         {%- else -%}
           {{ job.dpi }} DPI, {{ job.color_mode }}
         {%- endif -%}
       </td>
       <td>{{ status(job.status) }}</td>
-      <td class="num"><a class="btn ghost small icon-btn" href="{{ '/scan/' ~ job.id if job.status == 'open' else '/jobs/' ~ job.id }}" title="Open job" aria-label="Open job">{{ icon("chevron-right") }}</a></td>
+      <td class="num"><a class="btn ghost small icon-btn" href="{{ ('/' ~ ('scan' if job.kind == 'scan' else 'print') ~ '/' ~ job.id) if job.status == 'open' else '/jobs/' ~ job.id }}" title="Open job" aria-label="Open job">{{ icon("chevron-right") }}</a></td>
     </tr>
   {% else %}
     <tr><td colspan="9" class="empty">No jobs yet.</td></tr>

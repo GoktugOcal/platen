@@ -8,7 +8,8 @@ document routing (email, Paperless-ngx) on top of **CUPS** and **SANE**, in one 
 that runs comfortably on a Raspberry Pi. It does not ship its own printer drivers or
 protocol code.
 
-> **Status: v0.5.** Multiple users, printing (including Office documents), scanning from
+> **Status: v0.6.** Multiple users, printing (including Office documents) with preview,
+> printer options, presets, reprint and hold-and-release, scanning from
 > the glass or the document feeder with page tools, PDF or image output and presets,
 > scan-to-email, Paperless-ngx upload, automatic printer and scanner discovery, a job
 > log, a usage dashboard with toner history, and page quotas. See [CHANGELOG.md](CHANGELOG.md)
@@ -22,9 +23,18 @@ protocol code.
 
 ## What it does
 
-- **Print**: upload a PDF, JPEG, PNG or plain-text file. Choose the printer, copies,
-  one- or two-sided, color mode and page range. Platen counts pages itself, sends the job
-  to CUPS, and follows it until it completes.
+- **Print**: upload a PDF, JPEG, PNG, HEIC (iPhone photos) or plain-text file, or several
+  PDFs and photos at once to print as one job. Choose the printer, copies, one- or
+  two-sided, color, page range, and from what the printer reports: **paper size,
+  orientation, scaling** (fit / actual size / fill), **pages per sheet** and **quality**.
+  Platen counts pages itself, sends the job to CUPS, and follows it until it completes.
+- **Preview** the pages before anything is printed, then print, change the settings, or
+  discard. **Print again** from any finished job while its file is kept.
+- **Hold and release**: tick *Hold until I release it* and the job waits in Platen until
+  you press *Release* on your phone at the printer (cancelled after 24 hours). Secure
+  printing without special hardware.
+- **Print presets**: save the settings you use often ("Two-sided, 2 per sheet") and fill
+  the form with one click. Admins can share presets.
 - **Scan** from the glass page by page, or from the **document feeder** (one- or two-sided)
   until it is empty. Choose the paper size (A4, Letter, Legal, A5 or the whole glass).
   Before finishing you can **rotate, crop** (drag, or fit to the content), **reorder** (drag
@@ -119,6 +129,7 @@ All settings are environment variables (see `.env.example`):
 | `PLATEN_HOST` | `0.0.0.0` | Address to listen on; `127.0.0.1` when only a local proxy or tunnel should reach it |
 | `PLATEN_DATABASE_URL` | SQLite in `/data` | e.g. `postgresql+psycopg://user:pw@host/db` |
 | `PLATEN_RETENTION_DAYS` | `30` | Days before stored files (uploads, PDFs) are deleted. Job records stay |
+| `PLATEN_HOLD_HOURS` | `24` | Held print jobs not released within this many hours are cancelled |
 | `PLATEN_MAX_UPLOAD_MB` | `50` | Upload size limit |
 | `PLATEN_RATE_LIMIT_PER_MINUTE` | `600` | Requests per minute per user (per IP before login); 0 = off |
 | `PLATEN_HEAVY_RATE_LIMIT_PER_MINUTE` | `30` | Uploads, scans, retries and device searches per minute per user; 0 = off |
@@ -320,6 +331,19 @@ More scanning calls:
 | `PUT /api/scan/{id}/pages` | `{"pages": [ids in the new order]}` |
 | `POST /api/scan/{id}/finish` | Also takes `format` (`pdf`, `jpeg`, `png`), `quality` (`null`, `60`, `40`), `skip_blank`, `save_preset` (a name) and `share_preset` |
 | `GET /api/presets`, `DELETE /api/presets/{id}` | List and delete presets |
+
+More printing calls:
+
+| Call | What it does |
+|---|---|
+| `GET /api/printers/{name}/capabilities` | Paper sizes (and which are loaded), qualities, pages per sheet, color, duplex |
+| `POST /api/print` with `media`, `orientation`, `scaling`, `number_up`, `quality` | e.g. `media=iso_a5_148x210mm`, `orientation=landscape`, `scaling=fit` (`fill`, `none`), `number_up=2`, `quality=draft` |
+| `POST /api/print` with several `file` fields | PDFs and photos printed as one job, in the order given |
+| `POST /api/print` with `hold=true` | Wait for release; then `POST /api/jobs/{id}/release` |
+| `POST /api/print` with `preset=3` | Use a print preset (fields you give override it); `save_preset=Name` saves one |
+| `POST /api/jobs/{id}/reprint` | Print a finished job again; optional `{"printer": "...", "copies": 2, "hold": true}` |
+| `GET /api/print/{id}/pages/{n}` | JPEG preview of page *n* |
+| `GET /api/print/presets`, `DELETE /api/print/presets/{id}` | List and delete print presets |
 
 ## Development
 

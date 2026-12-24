@@ -88,6 +88,8 @@ class Settings(BaseSettings):
     supply_sample_minutes: int = 360
 
     retention_days: int = 30
+    # Held print jobs ("print later, release at the printer") are cancelled after this.
+    hold_hours: int = 24
     max_upload_mb: int = 50
 
     # Abuse protection (0 turns a limit off). Counted per logged-in user, else per IP.

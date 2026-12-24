@@ -36,8 +36,11 @@ COPY docker/cupsd.conf /etc/cups/cupsd.conf
 WORKDIR /opt/platen
 COPY pyproject.toml ./
 # Install dependencies from pyproject (Debian already provides pycups, img2pdf, Pillow).
+# Pin Pillow to Debian's version so nothing (e.g. pillow-heif) pulls in a second copy.
 RUN python3 -m venv --system-site-packages "$VIRTUAL_ENV" \
- && pip install --no-cache-dir $(python3 -c "import tomllib; print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))")
+ && echo "pillow==$(python3 -c 'import PIL; print(PIL.__version__)')" > /tmp/constraints.txt \
+ && pip install --no-cache-dir -c /tmp/constraints.txt $(python3 -c "import tomllib; print(' '.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))") \
+ && rm /tmp/constraints.txt
 
 COPY docker/entrypoint.sh ./docker/entrypoint.sh
 COPY app ./app

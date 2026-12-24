@@ -4,6 +4,33 @@ All notable changes to Platen. Versions follow [semantic versioning](https://sem
 before 1.0, minor versions may change configuration, and upgrades migrate data
 automatically.
 
+## [0.6.0] - 2026-12-24
+
+Printing depth.
+
+### Added
+- **Printer options**: paper size (with the sizes loaded in a tray marked), orientation,
+  scaling (fit to page, actual size, fill), pages per sheet and print quality. Paper sizes
+  and qualities are read from the printer; options the printer lacks (two-sided, color)
+  are not offered.
+- **Preview**: see the pages before printing, change the settings or discard the file.
+  Office documents are converted for the preview. Print jobs show their pages too.
+- **Several files at once**: PDFs and photos are combined into one PDF, photos fitted to
+  the chosen paper size.
+- **HEIC photos** (iPhone and many Android phones) can be printed.
+- **Print again** from a finished job while its file is kept.
+- **Hold and release**: a held job waits in Platen until its owner releases it, for example
+  from a phone at the printer. Held jobs not released within `PLATEN_HOLD_HOURS` (default
+  24) are cancelled.
+- **Print presets**, per user or shared by an admin.
+- API: print options, several files, `hold`, `preset` and `save_preset` on `/api/print`;
+  `/api/printers/{name}/capabilities`, `/api/jobs/{id}/release`, `/api/jobs/{id}/reprint`,
+  page previews, and `/api/print/presets`.
+
+### Changed
+- A job's page count takes pages per sheet into account (quotas and statistics count
+  printed sides).
+
 ## [0.5.0] - 2026-12-24
 
 Scanning depth.

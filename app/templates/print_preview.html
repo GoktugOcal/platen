@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Preview · {{ job.filename }}{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>{{ icon("eye", size=22) }}Preview</h1>
+    <p>{{ job.filename }}{% if job.document_pages %} · {{ job.document_pages }} page{{ "s" if job.document_pages != 1 }}{% endif %}{% if job.reprint_of %} · printing <a href="/jobs/{{ job.reprint_of }}">an earlier job</a> again{% endif %}<br>
+      Check the pages and the settings, then print. Nothing has been sent to the printer yet.</p>
+  </div>
+  <div class="page-actions">
+    <form method="post" action="/print/{{ job.id }}/discard" data-confirm="Discard this file without printing?">
+      <button type="submit" class="outline">{{ icon("trash-2") }}Discard</button>
+    </form>
+  </div>
+</div>
+
+{% if error %}<p class="error" role="alert">{{ icon("circle-alert") }}<span>{{ error }}</span></p>{% endif %}
+
+<div class="cols preview-cols">
+  <section class="card">
+    <div class="card-header"><div><h2 class="card-title">Pages</h2>
+      {% if previewable and job.document_pages and job.document_pages > shown %}<p class="card-description">The first {{ shown }} of {{ job.document_pages }} pages</p>{% endif %}</div></div>
+    {% if previewable %}
+    <ol class="print-pages">
+      {% for n in range(1, shown + 1) %}
+      <li>
+        <img src="/print/{{ job.id }}/pages/{{ n }}" alt="Page {{ n }}" loading="lazy" decoding="async">
+        <span class="muted small">{{ n }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% elif file_kind == "text" %}
+    <p class="notice">{{ icon("info") }}<span>Plain text is laid out by the printer, so there is no preview. The settings still apply.</span></p>
+    {% else %}
+    <p class="notice">{{ icon("info") }}<span>No preview is available for this file.</span></p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-header"><div><h2 class="card-title">Settings</h2></div></div>
+    <form method="post" action="/print/{{ job.id }}/submit">
+      {% include "_print_settings.html" %}
+      <div class="form-actions">
+        <button type="submit" style="width:100%" data-busy>{{ icon("printer") }}Print</button>
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}

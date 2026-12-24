@@ -27,6 +27,7 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 | v0.3 | Statistics dashboard, toner history, page quotas, remote access through any proxy or tunnel, Apache-2.0 |
 | v0.4 | New UI, own mDNS discovery, published multi-arch images and CI, LibreOffice inside Platen, security hardening, demo compose |
 | v0.5 | Document feeder (one- and two-sided), paper size, rotate/crop/reorder, blank-page removal, PDF/JPEG/PNG/ZIP output, scan presets |
+| v0.6 | Print preview, paper size/orientation/scaling/pages per sheet/quality, several files and HEIC in one job, reprint, hold and release, print presets |
 
 ## v0.5: Scanning depth
 Goal: match scanservjs on scanning while keeping Platen's routing. **Status: released in
@@ -44,16 +45,16 @@ v0.5.0.**
 | Same page tools in the API | Done | |
 
 ## v0.6: Printing depth
-Goal: match cups-web on printing.
+Goal: match cups-web on printing. **Status: released in v0.6.0.**
 
-| Item | Effort | Notes |
+| Item | Status | Notes |
 |---|---|---|
-| Print preview (page thumbnails) | M | `pdftoppm` (poppler is already in the image) |
-| Options: paper size, orientation, scaling (fit/actual), pages per sheet, quality | S | read from the printer's capabilities |
-| Print presets per user | S | |
-| Several images in one job (merge into one PDF), HEIC photos | S | `pillow-heif` |
-| Reprint from history | S | while the file is still kept |
-| Hold and release: a job waits until the user releases it from their phone at the printer | M | a "secure print" without special hardware |
+| Print preview (page thumbnails) | Done | `pdftoppm`; Office files are converted first |
+| Options: paper size, orientation, scaling (fit/actual/fill), pages per sheet, quality | Done | paper sizes and qualities come from the printer; the rest is done by the CUPS filters |
+| Print presets per user | Done | plus shared admin presets |
+| Several files in one job (merged into one PDF), HEIC photos | Done | `pillow-heif`, pinned to Debian's Pillow |
+| Reprint from history | Done | opens the preview with the old settings; API reprints directly |
+| Hold and release: a job waits until the user releases it from their phone at the printer | Done | cancelled after `PLATEN_HOLD_HOURS` (24) |
 
 ## v0.7: Native print queue (the main differentiator)
 Goal: phones and laptops add Platen as a normal printer (AirPrint / Mopria / IPP Everywhere),

@@ -13,11 +13,12 @@ from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from ..models import Delivery, Job, Role, ScanPage, ScanPreset, User
+from ..models import Delivery, Job, PrintPreset, Role, ScanPage, ScanPreset, User
 from ..services import (
     DeliveryRequest,
     OutputRequest,
     PaperlessRequest,
+    PrintOptions,
     ServiceError,
     Services,
 )
@@ -62,6 +63,12 @@ def preset_out(preset: ScanPreset) -> dict:
     data = preset.model_dump(mode="json", exclude={"paperless"})
     data["shared"] = preset.shared
     data["paperless"] = json.loads(preset.paperless) if preset.paperless else None
+    return data
+
+
+def print_preset_out(preset: PrintPreset) -> dict:
+    data = preset.model_dump(mode="json")
+    data["shared"] = preset.shared
     return data
 
 
@@ -231,16 +238,90 @@ async def retry_delivery(request: Request, job_id: str, delivery_id: str):
 @router.post("/print", status_code=202)
 async def print_file(
     request: Request,
-    file: UploadFile = File(...),
-    printer: str = Form(...),
-    copies: int = Form(1),
-    duplex: str = Form("one-sided"),
-    color_mode: str = Form(""),
+    file: list[UploadFile] = File(...),
+    printer: str | None = Form(None),
+    copies: int | None = Form(None),
+    duplex: str | None = Form(None),
+    color_mode: str | None = Form(None),
     page_range: str = Form(""),
+    media: str | None = Form(None),
+    orientation: str | None = Form(None),
+    scaling: str | None = Form(None),
+    number_up: int | None = Form(None),
+    quality: str | None = Form(None),
+    hold: bool | None = Form(None),
+    preset: int | None = Form(None),
+    save_preset: str | None = Form(None),
+    share_preset: bool = Form(False),
 ):
-    job = await _svc(request).create_print_job(_user(request), file, printer, copies, duplex,
-                                               color_mode, page_range)
+    """Print one file, or several PDFs and photos as one job. Settings left out come
+    from ``preset`` when given, else the printer's defaults."""
+    svc, user = _svc(request), _user(request)
+    opts = PrintOptions()
+    if preset is not None:
+        saved = svc.get_print_preset(preset, user)
+        opts = PrintOptions.from_preset(saved)
+        printer = printer or saved.printer or None
+    given = {"copies": copies, "duplex": duplex, "color_mode": color_mode, "media": media,
+             "orientation": orientation, "scaling": scaling, "number_up": number_up,
+             "quality": quality, "hold": hold}
+    for name, value in given.items():
+        if value is not None:
+            setattr(opts, name, value)
+    opts.page_range = page_range
+    if not printer:
+        raise ServiceError("Give a printer (or a preset that has one)")
+    job = await svc.create_print_job(user, file, printer, opts, preset_name=save_preset,
+                                     share_preset=share_preset)
     return job_out(job)
+
+
+@router.get("/printers/{name}/capabilities")
+async def printer_capabilities(request: Request, name: str):
+    svc = _svc(request)
+    info = await svc.get_printer(name, _user(request))
+    return (await svc.printer_caps(info.name)).to_dict()
+
+
+@router.get("/print/{job_id}/pages/{page}")
+async def print_page_preview(request: Request, job_id: str, page: int):
+    """A JPEG of one page of a print job's document."""
+    path = await _svc(request).print_page_preview(job_id, _user(request), page)
+    return FileResponse(path, media_type="image/jpeg")
+
+
+class Reprint(BaseModel):
+    printer: str | None = None        # default: the same printer
+    copies: int | None = None
+    hold: bool = False
+
+
+@router.post("/jobs/{job_id}/reprint", status_code=202)
+async def reprint_job(request: Request, job_id: str, body: Reprint | None = None):
+    """Print a finished job again with the same settings."""
+    body = body or Reprint()
+    svc, user = _svc(request), _user(request)
+    old = svc.get_job(job_id, user)
+    opts = PrintOptions.from_job(old)
+    opts.hold = body.hold
+    if body.copies is not None:
+        opts.copies = body.copies
+    return job_out(await svc.reprint_job(job_id, user, body.printer, opts))
+
+
+@router.post("/jobs/{job_id}/release", status_code=202)
+async def release_job(request: Request, job_id: str):
+    return job_out(await _svc(request).release_job(job_id, _user(request)))
+
+
+@router.get("/print/presets")
+async def print_presets(request: Request):
+    return [print_preset_out(p) for p in _svc(request).list_print_presets(_user(request))]
+
+
+@router.delete("/print/presets/{preset_id}", status_code=204)
+async def delete_print_preset(request: Request, preset_id: int):
+    _svc(request).delete_print_preset(preset_id, _user(request))
 
 
 # --- scan ----------------------------------------------------------------------

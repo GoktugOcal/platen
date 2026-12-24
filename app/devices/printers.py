@@ -50,6 +50,105 @@ class CupsJobState:
         return self.state in ("cancelled", "aborted", "completed")
 
 
+QUALITY_NAMES = {3: "draft", 4: "normal", 5: "high"}
+DEFAULT_NUMBER_UP = [1, 2, 4, 6, 9, 16]
+
+# Friendly names for common PWG media names ("iso_a4_210x297mm" -> "A4").
+MEDIA_NAMES = {
+    "iso_a3": "A3", "iso_a4": "A4", "iso_a5": "A5", "iso_a6": "A6", "iso_b5": "B5",
+    "jis_b5": "B5 (JIS)", "jis_b6": "B6 (JIS)", "na_letter": "Letter", "na_legal": "Legal",
+    "na_executive": "Executive", "na_foolscap": "Foolscap", "na_oficio": "Oficio",
+    "na_ledger": "Ledger", "na_index-4x6": "Photo 4 × 6 in", "na_5x7": "Photo 5 × 7 in",
+    "om_small-photo": "Photo 10 × 15 cm", "iso_dl": "Envelope DL", "iso_c5": "Envelope C5",
+    "iso_c6": "Envelope C6", "na_number-10": "Envelope #10", "jpn_hagaki": "Postcard (Hagaki)",
+}
+# Shown first, in this order; everything else follows in the printer's order.
+COMMON_MEDIA = ["iso_a4", "na_letter", "na_legal", "iso_a5", "iso_a3"]
+_MEDIA_RE = re.compile(r"^([a-z0-9]+_[a-z0-9.-]+)_([\d.]+)x([\d.]+)(mm|in)$")
+
+
+def media_size_mm(name: str) -> tuple[float, float] | None:
+    """Width and height of a PWG self-describing media name, in millimetres."""
+    m = _MEDIA_RE.match(name or "")
+    if not m:
+        return None
+    factor = 25.4 if m.group(4) == "in" else 1.0
+    return float(m.group(2)) * factor, float(m.group(3)) * factor
+
+
+def media_label(name: str) -> str:
+    m = _MEDIA_RE.match(name or "")
+    if not m:
+        return name
+    known = MEDIA_NAMES.get(m.group(1))
+    if known:
+        return known
+    unit = m.group(4)
+    words = m.group(1).split("_", 1)[1].replace("-", " ").title()
+    return f"{words} ({m.group(2)} × {m.group(3)} {unit})"
+
+
+def sort_media(names: list[str]) -> list[str]:
+    usable = [n for n in names if _MEDIA_RE.match(n) and not n.startswith("custom_")]
+    def rank(name: str) -> tuple[int, int]:
+        base = _MEDIA_RE.match(name).group(1)
+        common = COMMON_MEDIA.index(base) if base in COMMON_MEDIA else len(COMMON_MEDIA)
+        return common, usable.index(name)
+    return sorted(dict.fromkeys(usable), key=rank)
+
+
+@dataclass
+class PrintCaps:
+    """What a printer offers. Orientation, scaling and pages per sheet are done by
+    the CUPS filters, so they are available on every printer."""
+
+    media: list[str] = field(default_factory=list)        # PWG names, common sizes first
+    media_default: str = ""
+    media_ready: list[str] = field(default_factory=list)  # loaded in a tray right now
+    qualities: list[str] = field(default_factory=list)    # draft / normal / high
+    quality_default: str = ""
+    number_up: list[int] = field(default_factory=lambda: list(DEFAULT_NUMBER_UP))
+    color: bool = False
+    duplex: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "media": [{"name": m, "label": media_label(m), "loaded": m in self.media_ready}
+                      for m in self.media],
+            "media_default": self.media_default, "qualities": self.qualities,
+            "quality_default": self.quality_default, "number_up": self.number_up,
+            "color": self.color, "duplex": self.duplex,
+        }
+
+
+CAPABILITY_ATTRIBUTES = [
+    "media-supported", "media-default", "media-ready", "print-quality-supported",
+    "print-quality-default", "number-up-supported", "sides-supported", "color-supported",
+    "print-color-mode-supported",
+]
+
+
+def caps_from_attrs(attrs: dict) -> PrintCaps:
+    def qualities(values) -> list[str]:
+        return [QUALITY_NAMES[int(v)] for v in _as_list(values) if int(v) in QUALITY_NAMES]
+
+    number_up = sorted({int(v) for v in _as_list(attrs.get("number-up-supported"))
+                        if isinstance(v, int) and 1 <= v <= 16})
+    default_quality = qualities(attrs.get("print-quality-default"))
+    return PrintCaps(
+        media=sort_media([str(m) for m in _as_list(attrs.get("media-supported"))]),
+        media_default=str(attrs.get("media-default") or ""),
+        media_ready=[str(m) for m in _as_list(attrs.get("media-ready"))],
+        qualities=qualities(attrs.get("print-quality-supported")),
+        quality_default=default_quality[0] if default_quality else "",
+        number_up=number_up if len(number_up) > 1 else list(DEFAULT_NUMBER_UP),
+        color=bool(attrs.get("color-supported"))
+        or "color" in _as_list(attrs.get("print-color-mode-supported")),
+        duplex=any(str(s).startswith("two-sided")
+                   for s in _as_list(attrs.get("sides-supported"))),
+    )
+
+
 class PrinterBackend(Protocol):
     def list_printers(self) -> list[PrinterInfo]: ...
     def ensure_queue(self, name: str, uri: str, label: str | None = None) -> str: ...
@@ -58,6 +157,7 @@ class PrinterBackend(Protocol):
     def job_state(self, job_id: int) -> CupsJobState: ...
     def cancel(self, job_id: int) -> None: ...
     def supply_levels(self, name: str) -> list[Marker]: ...
+    def capabilities(self, name: str) -> PrintCaps: ...
 
 
 MARKER_ATTRIBUTES = ["marker-names", "marker-levels", "marker-colors"]
@@ -199,6 +299,17 @@ class CupsPrinterBackend:
             impressions=int(impressions) if impressions else None,
         )
 
+    def capabilities(self, name: str) -> PrintCaps:
+        import cups
+
+        with self._lock:
+            try:
+                attrs = self._conn().getPrinterAttributes(
+                    name, requested_attributes=CAPABILITY_ATTRIBUTES)
+            except cups.IPPError as exc:
+                raise PrinterError(f"Cannot read the options of {name}: {exc.args[-1]}") from exc
+        return caps_from_attrs(attrs)
+
     def supply_levels(self, name: str) -> list[Marker]:
         """Toner/ink levels. Driverless CUPS queues often do not report them, so
         ask the printer itself over IPP when the queue has an ipp(s):// URI."""
@@ -291,6 +402,18 @@ class FakePrinterBackend:
             return CupsJobState(job["state"], reasons)
         job["state"] = "processing"
         return CupsJobState("processing", ["job-printing"])
+
+    def capabilities(self, name: str) -> PrintCaps:
+        info = self.printers.get(name)
+        if info is None:
+            raise PrinterError(f"unknown printer {name}")
+        return PrintCaps(
+            media=["iso_a4_210x297mm", "na_letter_8.5x11in", "iso_a5_148x210mm",
+                   "na_index-4x6_4x6in"],
+            media_default="iso_a4_210x297mm", media_ready=["iso_a4_210x297mm"],
+            qualities=["draft", "normal", "high"], quality_default="normal",
+            color=info.color, duplex=info.duplex,
+        )
 
     def supply_levels(self, name: str) -> list[Marker]:
         info = self.printers.get(name)

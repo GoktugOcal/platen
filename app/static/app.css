@@ -476,3 +476,28 @@ label:has(> input[type="checkbox"]) .icon { color: var(--muted-foreground); }
 .page-header h1 .icon { color: var(--muted-foreground); }
 .truncate { display: inline-block; max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 td.opts { min-width: 9rem; }
+
+/* printing: preview pages, held jobs */
+.print-pages { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 1rem; }
+.print-pages li { display: grid; gap: .25rem; justify-items: center; }
+.print-pages img { width: 100%; height: auto; aspect-ratio: auto; border: 1px solid var(--border); border-radius: .375rem;
+                   background: #fff; box-shadow: var(--shadow-sm); min-height: 6rem; }
+.print-pages.small-pages { grid-template-columns: repeat(auto-fill, minmax(6rem, 1fr)); gap: .75rem; }
+.presets a.preset-start { max-width: 100%; justify-content: flex-start; min-width: 0; }
+.print-options { margin-bottom: .25rem; }
+.held-card { border-color: var(--primary); }
+.held-card .card-title { display: inline-flex; align-items: center; gap: .5rem; }
+.held-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .25rem; }
+.held-list li { display: flex; align-items: center; gap: .5rem; padding: .5rem 0; border-bottom: 1px solid var(--border); }
+.held-list li:last-child { border-bottom: 0; }
+.held-list form { margin: 0; }
+.held-info { flex: 1; min-width: 0; display: grid; color: var(--foreground); }
+.held-info:hover { text-decoration: none; }
+.held-info .truncate { max-width: 100%; }
+@media (max-width: 600px) {
+  .print-pages { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+  .held-list button:not(.icon-btn) { min-height: 2.75rem; padding-inline: 1.25rem; }
+}
+.hold-option { margin-bottom: 1.25rem; }
+.hold-option label { margin-bottom: .125rem; }
+.hold-option p { margin: 0 0 0 1.625rem; }

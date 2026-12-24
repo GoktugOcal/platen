@@ -2,7 +2,9 @@
 {% from "_macros.html" import status %}
 {% block title %}Job {{ job.id }}{% endblock %}
 {% block content %}
-{% set active = job.status in ACTIVE_STATUSES and job.status != "open" %}
+{% set active = job.status in ACTIVE_STATUSES and job.status not in ("open", "held") %}
+{% set held = job.status == "held" %}
+{% set reprintable = job.kind == "print" and job.status in ("done", "failed", "cancelled") and has_file %}
 {% set delivering = deliveries | selectattr("status", "in", ["pending", "sending"]) | list | length > 0 %}
 <section id="job-status"
          {% if active or delivering %}hx-get="/jobs/{{ job.id }}" hx-trigger="every 2s" hx-select="#job-status" hx-swap="outerHTML"{% endif %}>
@@ -16,7 +18,17 @@
         {% set ext = (job.filename or "").rsplit(".", 1)[-1] | upper %}
         <a href="/jobs/{{ job.id }}/file" role="button" download>{{ icon("download") }}Download {{ ext if ext in ("PDF", "ZIP", "JPG", "PNG") else "file" }}</a>
       {% endif %}
-      {% if active %}
+      {% if held %}
+      <form method="post" action="/jobs/{{ job.id }}/release">
+        <button type="submit" data-busy>{{ icon("printer") }}Release and print</button>
+      </form>
+      {% endif %}
+      {% if reprintable %}
+      <form method="post" action="/jobs/{{ job.id }}/reprint">
+        <button type="submit" class="outline" data-busy>{{ icon("repeat") }}Print again</button>
+      </form>
+      {% endif %}
+      {% if active or held %}
       <form method="post" action="/jobs/{{ job.id }}/cancel" data-confirm="Cancel this job?">
         <button type="submit" class="outline">{{ icon("x") }}Cancel job</button>
       </form>
@@ -25,6 +37,7 @@
   </div>
 
   {% if job.error %}<p class="error" role="alert">{{ icon("circle-alert") }}<span>{{ job.error }}</span></p>{% endif %}
+  {% if held %}<p class="notice">{{ icon("hand") }}<span>Waiting for you to release it. Press <em>Release and print</em> when you are at the printer; it is cancelled if not released within {{ hold_hours }} hours.</span></p>{% endif %}
   {% if active %}<p class="notice"><span aria-busy="true">{{ "Printing…" if job.kind == "print" else "Making the file…" }}</span></p>{% endif %}
 
   <div class="cols">
@@ -34,12 +47,18 @@
         <tbody>
           <tr><th>Device</th><td>{{ job.device_label or job.device }}</td></tr>
           {% if job.filename %}<tr><th>File</th><td>{{ job.filename }}{% if job.file_size %} <span class="muted">({{ job.file_size | filesize }})</span>{% endif %}</td></tr>{% endif %}
-          <tr><th>Pages</th><td>{{ job.pages if job.pages is not none else "unknown" }}</td></tr>
+          <tr><th>Pages</th><td>{% if job.pages is not none %}{{ job.pages }}{% elif job.document_pages %}{{ job.document_pages }} <span class="muted">in the document</span>{% else %}unknown{% endif %}</td></tr>
           {% if job.kind == "print" %}
+          {% if job.document_pages and job.number_up > 1 %}<tr><th>Document</th><td>{{ job.document_pages }} pages</td></tr>{% endif %}
           <tr><th>Copies</th><td>{{ job.copies }}</td></tr>
           <tr><th>Sides</th><td>{{ DUPLEX_OPTIONS.get(job.duplex, "") }}</td></tr>
           <tr><th>Color</th><td>{{ COLOR_OPTIONS.get(job.color_mode or "", job.color_mode) }}</td></tr>
           {% if job.page_range %}<tr><th>Page range</th><td>{{ job.page_range }}</td></tr>{% endif %}
+          <tr><th>Paper</th><td>{{ media_label(job.media) if job.media else "Printer default" }}{% if job.orientation %} · {{ ORIENTATION_OPTIONS.get(job.orientation) | lower }}{% endif %}</td></tr>
+          {% if job.scaling %}<tr><th>Scaling</th><td>{{ SCALING_OPTIONS.get(job.scaling, job.scaling) }}</td></tr>{% endif %}
+          {% if job.number_up > 1 %}<tr><th>Pages per sheet</th><td>{{ job.number_up }}</td></tr>{% endif %}
+          {% if job.print_quality %}<tr><th>Quality</th><td>{{ QUALITY_OPTIONS.get(job.print_quality, job.print_quality) }}</td></tr>{% endif %}
+          {% if job.reprint_of %}<tr><th>Printed again from</th><td><a href="/jobs/{{ job.reprint_of }}">job {{ job.reprint_of }}</a></td></tr>{% endif %}
           {% if job.cups_job_id %}<tr><th>CUPS job</th><td>{{ job.cups_job_id }}</td></tr>{% endif %}
           {% else %}
           <tr><th>Resolution</th><td>{{ job.dpi }} DPI</td></tr>
@@ -57,6 +76,23 @@
       </table>
     </section>
 
+    {% if job.kind == "print" %}
+    <section class="card">
+      <div class="card-header"><div><h2 class="card-title">Pages</h2>
+        {% if previewable and job.document_pages and job.document_pages > thumbs %}<p class="card-description">The first {{ thumbs }} of {{ job.document_pages }} pages</p>{% endif %}</div></div>
+      {% if previewable %}
+      <ol class="print-pages small-pages">
+        {% for n in range(1, thumbs + 1) %}
+        <li><img src="/print/{{ job.id }}/pages/{{ n }}" alt="Page {{ n }}" loading="lazy" decoding="async"><span class="muted small">{{ n }}</span></li>
+        {% endfor %}
+      </ol>
+      {% elif job.files_purged %}
+      <p class="muted" style="margin:0">The file was deleted after the retention period.</p>
+      {% else %}
+      <p class="muted" style="margin:0">No preview for this file.</p>
+      {% endif %}
+    </section>
+    {% else %}
     <section class="card">
       <div class="card-header"><div><h2 class="card-title">Deliveries</h2>
         <p class="card-description">Where the scan was sent</p></div></div>
@@ -79,9 +115,10 @@
       </div>
       {% endfor %}
       {% else %}
-      <p class="muted" style="margin:0">{{ "Not sent anywhere. Download it above." if job.kind == "scan" else "Print jobs are not delivered anywhere." }}</p>
+      <p class="muted" style="margin:0">Not sent anywhere. Download it above.</p>
       {% endif %}
     </section>
+    {% endif %}
   </div>
 </section>
 <p><a href="/jobs" class="btn ghost small">← All jobs</a></p>

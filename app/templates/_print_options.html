@@ -1,0 +1,64 @@
+{# Settings that depend on the chosen printer; re-drawn by /print/options. #}
+<div id="print-options" class="print-options">
+  <div class="grid-2">
+    <label>Copies
+      <input type="number" name="copies" min="1" max="99" value="{{ values.copies or 1 }}" required>
+    </label>
+    <label>Pages <span class="muted">(optional, e.g. 1-3,5)</span>
+      <input type="text" name="page_range" value="{{ values.page_range or '' }}" pattern="[0-9 ,\-]*" placeholder="All pages">
+    </label>
+    <label>Sides
+      <select name="duplex">
+        {% for value, label in DUPLEX_OPTIONS.items() if value == "one-sided" or caps.duplex %}
+        <option value="{{ value }}" {% if value == values.duplex %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Color
+      <select name="color_mode">
+        {% for value, label in COLOR_OPTIONS.items() if value != "color" or caps.color %}
+        <option value="{{ value }}" {% if value == values.color_mode %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Paper size
+      <select name="media">
+        <option value="">Printer default{% if caps.media_default %} ({{ media_label(caps.media_default) }}){% endif %}</option>
+        {% for m in caps.media %}
+        <option value="{{ m }}" {% if m == values.media %}selected{% endif %}>{{ media_label(m) }}{% if m in caps.media_ready %} · loaded{% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Orientation
+      <select name="orientation">
+        {% for value, label in ORIENTATION_OPTIONS.items() %}
+        <option value="{{ value }}" {% if value == values.orientation %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Scaling
+      <select name="scaling">
+        {% for value, label in SCALING_OPTIONS.items() %}
+        <option value="{{ value }}" {% if value == values.scaling %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Pages per sheet
+      <select name="number_up">
+        {% for n in caps.number_up %}
+        <option value="{{ n }}" {% if n == values.number_up %}selected{% endif %}>{{ n }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% if caps.qualities %}
+    <label>Quality
+      <select name="quality">
+        <option value="">Printer default{% if caps.quality_default %} ({{ QUALITY_OPTIONS.get(caps.quality_default, caps.quality_default) | lower }}){% endif %}</option>
+        {% for q in caps.qualities %}
+        <option value="{{ q }}" {% if q == values.quality %}selected{% endif %}>{{ QUALITY_OPTIONS.get(q, q) }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+  </div>
+</div>

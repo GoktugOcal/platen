@@ -1,13 +1,48 @@
 {% extends "base.html" %}
-{% from "_macros.html" import jobs_table %}
+{% from "_macros.html" import jobs_table, print_summary %}
 {% block title %}Print{% endblock %}
 {% block content %}
 <div class="page-header">
   <div>
     <h1>Print a file</h1>
-    <p>Upload a document and send it to a printer. {{ "PDF, Office documents, images or plain text." if features.office else "PDF, JPEG, PNG or plain text." }}</p>
+    <p>Upload a document and send it to a printer. {{ "PDF, Office documents, photos or plain text." if features.office else "PDF, photos or plain text." }}</p>
   </div>
 </div>
+
+{% if held %}
+<section class="card held-card">
+  <div class="card-header"><div><h2 class="card-title">{{ icon("hand") }}Waiting for you to release</h2>
+    <p class="card-description">Start these when you are at the printer. Not released within {{ hold_hours }} hours, they are cancelled.</p></div></div>
+  <ul class="held-list">
+    {% for job in held %}
+    <li>
+      <a href="/jobs/{{ job.id }}" class="held-info">
+        <strong class="truncate">{{ job.filename }}</strong>
+        <span class="muted small">{{ job.device_label }}{% if job.document_pages %} · {{ job.document_pages }} page{{ "s" if job.document_pages != 1 }}{% endif %}{% if job.copies > 1 %} × {{ job.copies }}{% endif %} · held {{ job.held_at | shorttime }}</span>
+      </a>
+      <form method="post" action="/jobs/{{ job.id }}/release">
+        <input type="hidden" name="next" value="/print">
+        <button type="submit" data-busy>{{ icon("printer") }}Release</button>
+      </form>
+      <form method="post" action="/jobs/{{ job.id }}/cancel" data-confirm="Cancel {{ job.filename }}?">
+        <input type="hidden" name="next" value="/print">
+        <button type="submit" class="outline icon-btn" title="Cancel" aria-label="Cancel {{ job.filename }}">{{ icon("x") }}</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+
+{% if previews %}
+<section class="card">
+  <div class="card-header"><div><h2 class="card-title">In preview</h2>
+    <p class="card-description">Files you uploaded but have not printed yet</p></div></div>
+  {% for job in previews %}
+  <a class="resume" href="/print/{{ job.id }}">{{ icon("eye") }}<span>{{ job.filename }} · {{ job.created_at | localtime }}</span>{{ icon("chevron-right", size=14) }}</a>
+  {% endfor %}
+</section>
+{% endif %}
 
 {% if error %}<p class="error" role="alert">{{ icon("circle-alert") }}<span>{{ error }}</span></p>{% endif %}
 
@@ -17,40 +52,13 @@
       <p class="notice">{{ icon("info") }}<span>No printers are available to you. Check the <a href="/devices">Devices</a> page{% if not user.is_admin %} or ask an admin{% endif %}.</span></p>
     {% else %}
     <form method="post" action="/print" enctype="multipart/form-data">
-      <label>File ({{ "PDF, Office documents, images or plain text" if features.office else "PDF, JPEG, PNG or plain text" }})
-        <input type="file" name="file" accept="{{ accept }}" required>
+      <label>Files <span class="muted">(choose several PDFs or photos to print them as one job)</span>
+        <input type="file" name="file" accept="{{ accept }}" multiple required>
       </label>
-      <label>Printer
-        <select name="printer" required>
-          {% for p in printers %}
-          <option value="{{ p.name }}" {% if p.name == selected %}selected{% endif %}>{{ p.label }}{% if p.state == "stopped" %} (stopped){% endif %}</option>
-          {% endfor %}
-        </select>
-      </label>
-      <div class="grid-2">
-        <label>Copies
-          <input type="number" name="copies" min="1" max="99" value="{{ form.copies or 1 }}" required>
-        </label>
-        <label>Pages <span class="muted">(optional, e.g. 1-3,5)</span>
-          <input type="text" name="page_range" value="{{ form.page_range or '' }}" pattern="[0-9 ,\-]*" placeholder="All pages">
-        </label>
-        <label>Sides
-          <select name="duplex">
-            {% for value, label in DUPLEX_OPTIONS.items() %}
-            <option value="{{ value }}" {% if value == form.duplex %}selected{% endif %}>{{ label }}</option>
-            {% endfor %}
-          </select>
-        </label>
-        <label>Color
-          <select name="color_mode">
-            {% for value, label in COLOR_OPTIONS.items() %}
-            <option value="{{ value }}" {% if value == form.color_mode %}selected{% endif %}>{{ label }}</option>
-            {% endfor %}
-          </select>
-        </label>
-      </div>
+      {% include "_print_settings.html" %}
       <div class="form-actions">
-        <button type="submit">{{ icon("printer") }}Print</button>
+        <button type="submit" name="action" value="preview" class="outline" data-busy>{{ icon("eye") }}Preview</button>
+        <button type="submit" name="action" value="print" data-busy>{{ icon("printer") }}Print</button>
       </div>
     </form>
     {% endif %}
@@ -72,10 +80,34 @@
     </section>
     {% endif %}
     <section class="card">
+      <div class="card-header"><div><h2 class="card-title">Presets</h2>
+        <p class="card-description">Saved print settings. Tick “Save these settings” when you print.</p></div></div>
+      {% if presets %}
+      <ul class="presets">
+        {% for p in presets %}
+        <li>
+          <a href="/print?preset={{ p.id }}" class="btn outline preset-start" title="Fill the form with {{ p.name }}">
+            {{ icon("play") }}<span class="preset-name">{{ p.name }}</span>
+          </a>
+          <span class="muted small preset-summary">{{ print_summary(p) }}{% if p.shared %} · <span class="badge">Shared</span>{% endif %}</span>
+          {% if not p.shared or user.is_admin %}
+          <form method="post" action="/print/presets/{{ p.id }}/delete" data-confirm="Delete the preset {{ p.name }}?">
+            <button type="submit" class="small outline icon-btn" title="Delete {{ p.name }}" aria-label="Delete preset {{ p.name }}">{{ icon("trash-2") }}</button>
+          </form>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <div class="empty">{{ icon("bookmark", size=22) }}<p>No presets yet.</p></div>
+      {% endif %}
+    </section>
+    <section class="card">
       <div class="card-header"><div><h2 class="card-title">Tips</h2></div></div>
       <ul class="muted" style="margin:0">
-        <li>Two-sided printing saves paper; the Statistics page counts it.</li>
-        <li>Use a page range to print only part of a PDF.</li>
+        <li><em>Preview</em> shows the pages before anything is printed.</li>
+        <li>Two-sided and 2 pages per sheet save paper; the Statistics page counts it.</li>
+        <li>A finished job can be printed again from its page while the file is kept.</li>
         {% if not features.office %}<li>Office files: export to PDF first.</li>{% endif %}
       </ul>
     </section>

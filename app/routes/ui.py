@@ -7,22 +7,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from .. import __version__
 from ..auth import COOKIE_NAME, set_session_cookie
-from ..devices import PAPER_SIZES, source_kind, source_label
+from ..devices import PAPER_SIZES, media_label, source_kind, source_label
 from ..icons import icon
 from ..imaging import OUTPUT_FORMATS, QUALITY_LEVELS
 from ..models import ACTIVE_STATUSES, DeliveryStatus, JobKind, JobStatus, Role, User
 from ..services import (
     COLOR_OPTIONS,
     DUPLEX_OPTIONS,
+    ORIENTATION_OPTIONS,
+    PREVIEW_PAGES,
+    QUALITY_OPTIONS,
+    SCALING_OPTIONS,
     DeliveryRequest,
     OutputRequest,
     PaperlessRequest,
+    PrintOptions,
     ServiceError,
     Services,
 )
@@ -70,7 +75,9 @@ templates.env.globals.update(
     DUPLEX_OPTIONS=DUPLEX_OPTIONS, COLOR_OPTIONS=COLOR_OPTIONS, JobStatus=JobStatus,
     ACTIVE_STATUSES=ACTIVE_STATUSES, DeliveryStatus=DeliveryStatus,
     PAPER_SIZES=PAPER_SIZES, OUTPUT_FORMATS=OUTPUT_FORMATS, QUALITY_LEVELS=QUALITY_LEVELS,
-    source_kind=source_kind, source_label=source_label,
+    source_kind=source_kind, source_label=source_label, media_label=media_label,
+    ORIENTATION_OPTIONS=ORIENTATION_OPTIONS, SCALING_OPTIONS=SCALING_OPTIONS,
+    QUALITY_OPTIONS=QUALITY_OPTIONS,
 )
 
 
@@ -96,6 +103,7 @@ def render(request: Request, name: str, status_code: int = 200, **context) -> HT
         "email": settings.email_enabled, "paperless": settings.paperless_enabled,
         "office": settings.office_enabled,
     })
+    context.setdefault("hold_hours", settings.hold_hours)
     return templates.TemplateResponse(request, name, context, status_code=status_code)
 
 
@@ -114,39 +122,156 @@ async def index():
     return redirect("/print")
 
 
+def _int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _print_values(form) -> dict:
+    """The print settings in a submitted (or HTMX-included) form, for re-rendering."""
+    return {
+        "copies": _int(form.get("copies"), 1), "page_range": str(form.get("page_range", "")),
+        "duplex": str(form.get("duplex", "one-sided")),
+        "color_mode": str(form.get("color_mode", "")), "media": str(form.get("media", "")),
+        "orientation": str(form.get("orientation", "")),
+        "scaling": str(form.get("scaling", "")), "number_up": _int(form.get("number_up"), 1),
+        "quality": str(form.get("quality", "")), "hold": bool(form.get("hold")),
+    }
+
+
+def _values_from(opts: PrintOptions) -> dict:
+    return {"copies": opts.copies, "page_range": opts.page_range, "duplex": opts.duplex,
+            "color_mode": opts.color_mode, "media": opts.media,
+            "orientation": opts.orientation, "scaling": opts.scaling,
+            "number_up": opts.number_up, "quality": opts.quality, "hold": opts.hold}
+
+
+def _options(values: dict) -> PrintOptions:
+    return PrintOptions(**values)
+
+
+async def _printer_and_caps(s: Services, printers, selected: str | None):
+    printer = next((p for p in printers if p.name == selected), printers[0] if printers else None)
+    return printer, (await s.printer_caps(printer.name) if printer else None)
+
+
 async def _print_page(request: Request, status_code: int = 200, selected: str | None = None,
-                      form: dict | None = None, error: str | None = None) -> HTMLResponse:
+                      values: dict | None = None, error: str | None = None) -> HTMLResponse:
     s, user = svc(request), current_user(request)
+    printers = await s.list_printers(user)
+    printer, caps = await _printer_and_caps(s, printers, selected)
     return render(request, "print.html", status_code=status_code,
-                  quota=s.quota_status(user),
-                  printers=await s.list_printers(user), selected=selected,
+                  quota=s.quota_status(user), printers=printers, printer=printer, caps=caps,
+                  values=values or _values_from(PrintOptions()),
+                  presets=s.list_print_presets(user), held=s.held_jobs(user),
+                  previews=s.print_previews(user),
                   recent=s.list_jobs(user, kind=JobKind.PRINT, limit=5),
-                  accept=",".join(s.accepted_upload_types), form=form or {}, error=error)
+                  accept=",".join(s.accepted_upload_types), error=error)
 
 
 @router.get("/print")
-async def print_page(request: Request, printer: str | None = None):
-    return await _print_page(request, selected=printer)
+async def print_page(request: Request, printer: str | None = None, preset: int | None = None):
+    values = None
+    if preset is not None:
+        p = svc(request).get_print_preset(preset, current_user(request))
+        values = _values_from(PrintOptions.from_preset(p))
+        printer = printer or p.printer or None
+    return await _print_page(request, selected=printer, values=values)
 
 
 @router.post("/print")
-async def print_submit(
-    request: Request,
-    file: UploadFile = File(None),
-    printer: str = Form(""),
-    copies: int = Form(1),
-    duplex: str = Form("one-sided"),
-    color_mode: str = Form(""),
-    page_range: str = Form(""),
-):
+async def print_submit(request: Request):
+    form = await request.form()
+    values = _print_values(form)
+    printer = str(form.get("printer", ""))
+    preset_name = str(form.get("preset_name", "")) if form.get("save_preset") else None
     try:
-        job = await svc(request).create_print_job(current_user(request), file, printer, copies,
-                                                  duplex, color_mode, page_range)
+        job = await svc(request).create_print_job(
+            current_user(request), form.getlist("file"), printer, _options(values),
+            preview=form.get("action") == "preview", preset_name=preset_name,
+            share_preset=bool(form.get("share_preset")))
     except ServiceError as exc:
-        form = {"copies": copies, "duplex": duplex, "color_mode": color_mode,
-                "page_range": page_range}
-        return await _print_page(request, exc.status_code, printer, form, exc.message)
+        return await _print_page(request, exc.status_code, printer, values, exc.message)
+    if job.status == JobStatus.OPEN:
+        return redirect(f"/print/{job.id}")
     return redirect(f"/jobs/{job.id}")
+
+
+@router.get("/print/options")
+async def print_options_fragment(request: Request, printer: str = ""):
+    """The settings that depend on the printer, re-drawn when another one is picked."""
+    s, user = svc(request), current_user(request)
+    info = await s.get_printer(printer, user)
+    return render(request, "_print_options.html", caps=await s.printer_caps(info.name),
+                  values=_print_values(request.query_params))
+
+
+@router.post("/print/presets/{preset_id}/delete")
+async def print_preset_delete(request: Request, preset_id: int):
+    svc(request).delete_print_preset(preset_id, current_user(request))
+    return redirect("/print")
+
+
+async def _preview_page(request: Request, job_id: str, status_code: int = 200,
+                        values: dict | None = None, selected: str | None = None,
+                        error: str | None = None) -> HTMLResponse:
+    s, user = svc(request), current_user(request)
+    job = s.open_print(job_id, user)
+    try:
+        job = await s.prepare_print(job)
+    except ServiceError as exc:
+        error = error or exc.message
+    printers = await s.list_printers(user)
+    printer, caps = await _printer_and_caps(s, printers, selected or job.device)
+    kind = s.print_file_type(job)
+    return render(request, "print_preview.html", status_code=status_code, job=job,
+                  printers=printers, printer=printer, caps=caps,
+                  values=values or _values_from(PrintOptions.from_job(job)),
+                  previewable=kind in ("pdf", "jpeg", "png"), file_kind=kind, error=error,
+                  shown=min(job.document_pages or 1, PREVIEW_PAGES))
+
+
+@router.get("/print/{job_id}")
+async def print_preview(request: Request, job_id: str):
+    job = svc(request).get_job(job_id, current_user(request))
+    if job.kind != JobKind.PRINT or job.status != JobStatus.OPEN:
+        return redirect(f"/jobs/{job_id}")
+    return await _preview_page(request, job_id)
+
+
+@router.get("/print/{job_id}/pages/{page}")
+async def print_page_thumb(request: Request, job_id: str, page: int):
+    path = await svc(request).print_page_preview(job_id, current_user(request), page)
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.post("/print/{job_id}/submit")
+async def print_preview_submit(request: Request, job_id: str):
+    form = await request.form()
+    values = _print_values(form)
+    printer = str(form.get("printer", ""))
+    preset_name = str(form.get("preset_name", "")) if form.get("save_preset") else None
+    try:
+        await svc(request).submit_preview(job_id, current_user(request), printer,
+                                          _options(values), preset_name,
+                                          bool(form.get("share_preset")))
+    except ServiceError as exc:
+        if exc.status_code == 409:
+            raise
+        return await _preview_page(request, job_id, exc.status_code, values, printer,
+                                   exc.message)
+    return redirect(f"/jobs/{job_id}")
+
+
+@router.post("/print/{job_id}/discard")
+async def print_preview_discard(request: Request, job_id: str):
+    s, user = svc(request), current_user(request)
+    s.open_print(job_id, user)
+    await s.cancel_job(job_id, user)
+    return redirect("/print")
 
 
 # --- scan ------------------------------------------------------------------
@@ -405,7 +530,8 @@ async def scan_discard(request: Request, job_id: str):
 async def jobs_page(request: Request, kind: str = "", status: str = ""):
     jobs = svc(request).list_jobs(current_user(request), kind or None, status or None)
     query = urlencode({k: v for k, v in {"kind": kind, "status": status}.items() if v})
-    polling = any(j.status in ACTIVE_STATUSES and j.status != JobStatus.OPEN for j in jobs)
+    polling = any(j.status in ACTIVE_STATUSES and j.status not in (JobStatus.OPEN, JobStatus.HELD)
+                  for j in jobs)
     return render(request, "jobs.html", jobs=jobs, kind=kind, status=status, query=query,
                   polling=polling, statuses=[s.value for s in JobStatus])
 
@@ -414,14 +540,33 @@ async def jobs_page(request: Request, kind: str = "", status: str = ""):
 async def job_page(request: Request, job_id: str):
     s, user = svc(request), current_user(request)
     job = s.get_job(job_id, user)
+    if job.kind == JobKind.PRINT and job.status == JobStatus.OPEN:
+        return redirect(f"/print/{job_id}")
     deliveries = s.list_deliveries(job_id, user)
-    return render(request, "job.html", job=job, deliveries=deliveries)
+    has_file = (not job.files_purged and bool(job.file_path)
+                and Path(job.file_path).is_file())
+    previewable = (has_file and job.kind == JobKind.PRINT
+                   and s.print_file_type(job) in ("pdf", "jpeg", "png"))
+    return render(request, "job.html", job=job, deliveries=deliveries, has_file=has_file,
+                  previewable=previewable, thumbs=min(job.document_pages or 1, 6))
 
 
 @router.post("/jobs/{job_id}/cancel")
-async def job_cancel(request: Request, job_id: str):
+async def job_cancel(request: Request, job_id: str, next: str = Form("")):
     await svc(request).cancel_job(job_id, current_user(request))
-    return redirect(f"/jobs/{job_id}")
+    return redirect(_safe_next(next) if next else f"/jobs/{job_id}")
+
+
+@router.post("/jobs/{job_id}/release")
+async def job_release(request: Request, job_id: str, next: str = Form("")):
+    await svc(request).release_job(job_id, current_user(request))
+    return redirect(_safe_next(next) if next else f"/jobs/{job_id}")
+
+
+@router.post("/jobs/{job_id}/reprint")
+async def job_reprint(request: Request, job_id: str):
+    job = await svc(request).reprint_job(job_id, current_user(request), preview=True)
+    return redirect(f"/print/{job.id}")
 
 
 @router.post("/jobs/{job_id}/deliveries/{delivery_id}/retry")

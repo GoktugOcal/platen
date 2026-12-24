@@ -23,7 +23,8 @@ class JobKind(StrEnum):
 
 
 class JobStatus(StrEnum):
-    OPEN = "open"            # scan session still collecting pages
+    OPEN = "open"            # scan session collecting pages / print waiting in preview
+    HELD = "held"            # print waiting for its owner to release it at the printer
     QUEUED = "queued"
     RUNNING = "running"
     PRINTING = "printing"    # handed to CUPS, waiting for completion
@@ -32,7 +33,8 @@ class JobStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-ACTIVE_STATUSES = {JobStatus.OPEN, JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PRINTING}
+ACTIVE_STATUSES = {JobStatus.OPEN, JobStatus.HELD, JobStatus.QUEUED, JobStatus.RUNNING,
+                   JobStatus.PRINTING}
 FINAL_STATUSES = {JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED}
 
 
@@ -49,19 +51,28 @@ class Job(SQLModel, table=True):
     file_path: str | None = None      # absolute path of the stored file
     file_size: int | None = None
 
-    pages: int | None = None          # pages per copy (after page range)
+    pages: int | None = None          # printed pages per copy (after page range and n-up)
     copies: int = 1
     page_range: str | None = None
     duplex: str | None = None         # IPP "sides" value
     color_mode: str | None = None     # print: color/monochrome, scan: SANE mode
     dpi: int | None = None
+    # print only; None = the printer's default
+    media: str | None = None          # PWG media name, e.g. iso_a4_210x297mm
+    orientation: str | None = None    # portrait | landscape
+    scaling: str | None = None        # fit | fill | none (IPP print-scaling)
+    number_up: int = 1                # document pages per side of paper
+    print_quality: str | None = None  # draft | normal | high
+    document_pages: int | None = None  # pages in the document itself (preview)
+    held_at: datetime | None = None   # when the job started waiting for release
+    reprint_of: str | None = None     # id of the job this one prints again
     # scan only
     scan_source: str | None = None    # SANE --source value (flatbed, ADF, ADF Duplex, ...)
     paper_size: str | None = None     # key of PAPER_SIZES; None = the whole scan area
     output_format: str | None = None  # pdf | jpeg | png (several images become a ZIP)
     quality: int | None = None        # JPEG quality when re-encoding; None = keep the scan
     skip_blank: bool = False
-    preset_id: int | None = None
+    preset_id: int | None = None      # scan_preset or print_preset, by kind
 
     cups_job_id: int | None = None
     error: str | None = None
@@ -201,6 +212,31 @@ class ScanPreset(SQLModel, table=True):
     skip_blank: bool = False
     email: str = ""                   # "" = no email delivery
     paperless: str = ""               # JSON PaperlessRequest; "" = no Paperless delivery
+    created_at: datetime = Field(default_factory=utcnow)
+
+    @property
+    def shared(self) -> bool:
+        return self.owner == ""
+
+
+class PrintPreset(SQLModel, table=True):
+    """Saved print settings. owner "" = shared by an admin with everyone."""
+
+    __tablename__ = "print_preset"
+
+    id: int | None = Field(default=None, primary_key=True)
+    owner: str = Field(default="", index=True)
+    name: str
+    printer: str = ""                 # CUPS queue; "" = whichever printer is chosen
+    copies: int = 1
+    duplex: str = "one-sided"
+    color_mode: str | None = None
+    media: str | None = None
+    orientation: str | None = None
+    scaling: str | None = None
+    number_up: int = 1
+    print_quality: str | None = None
+    hold: bool = False
     created_at: datetime = Field(default_factory=utcnow)
 
     @property

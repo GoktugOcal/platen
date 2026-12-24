@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from pathlib import Path
 
-from ..convert import convert_gotenberg, convert_libreoffice
+from ..convert import convert_office
 from ..delivery import EmailError, PaperlessClient, PaperlessError, send_pdf
 from ..devices import PrinterError
+from ..devices.printers import QUALITY_NAMES
 from ..models import Delivery, DeliveryKind, DeliveryStatus, JobStatus, utcnow
 from .. import quotas
 from ..imaging import PageImage, build_output
@@ -36,14 +38,8 @@ async def convert_document(ctx: JobContext) -> None:
     if not detect_office(head, src.name):
         return
     out = ctx.job_dir / "converted.pdf"
-    settings = ctx.settings
-    if settings.office_backend == "gotenberg":
-        await asyncio.to_thread(convert_gotenberg, settings.gotenberg_url, src, out,
-                                settings.office_timeout, ctx.transports.get("gotenberg"))
-    else:
-        await asyncio.to_thread(convert_libreoffice, settings.libreoffice, src, out,
-                                settings.data_dir / "cache" / "libreoffice",
-                                settings.office_timeout)
+    await asyncio.to_thread(convert_office, ctx.settings, src, out,
+                            ctx.transports.get("gotenberg"))
     ctx.update(file_path=str(out))
 
 
@@ -54,8 +50,10 @@ async def count_print_pages(ctx: JobContext) -> None:
     with path.open("rb") as fh:
         file_type = detect_type(fh.read(4096))
     total = await asyncio.to_thread(count_pages, path, file_type or "")
-    pages = page_range_count(job.page_range, total) if total else None
-    ctx.update(pages=pages)
+    pages = None
+    if total:
+        pages = math.ceil(page_range_count(job.page_range, total) / max(job.number_up, 1))
+    ctx.update(pages=pages, document_pages=total)
     # Quota check now that the real page count is known (text files: counted after).
     user = ctx.db.get_user_by_name(job.user)
     if user is not None and pages:
@@ -76,6 +74,7 @@ async def submit_print(ctx: JobContext) -> None:
         options["print-color-mode"] = job.color_mode
     if job.page_range:
         options["page-ranges"] = job.page_range.replace(" ", "")
+    options.update(print_options(job))
     title = f"platen-{job.id} {job.filename or ''}".strip()
     cups_id = await asyncio.to_thread(
         ctx.printers.submit, job.device, Path(job.file_path), title, options
@@ -85,6 +84,27 @@ async def submit_print(ctx: JobContext) -> None:
         await asyncio.to_thread(ctx.printers.cancel, cups_id)
         raise JobCancelled()
     ctx.update(cups_job_id=cups_id, status=JobStatus.PRINTING)
+
+
+ORIENTATIONS = {"portrait": "3", "landscape": "4"}
+QUALITY_VALUES = {name: str(value) for value, name in QUALITY_NAMES.items()}
+
+
+def print_options(job) -> dict[str, str]:
+    """Paper, orientation, scaling, pages per sheet and quality as CUPS options.
+    Anything left at the printer default is not sent."""
+    options = {}
+    if job.media:
+        options["media"] = job.media
+    if job.orientation in ORIENTATIONS:
+        options["orientation-requested"] = ORIENTATIONS[job.orientation]
+    if job.scaling:
+        options["print-scaling"] = job.scaling
+    if job.number_up and job.number_up > 1:
+        options["number-up"] = str(job.number_up)
+    if job.print_quality in QUALITY_VALUES:
+        options["print-quality"] = QUALITY_VALUES[job.print_quality]
+    return options
 
 
 async def wait_print(ctx: JobContext) -> None:

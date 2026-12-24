@@ -53,11 +53,25 @@ def _v05_scanning(conn: Connection) -> None:
     })
 
 
+def _v06_printing(conn: Connection) -> None:
+    _add_columns(conn, "job", {
+        "media": "VARCHAR",
+        "orientation": "VARCHAR",
+        "scaling": "VARCHAR",
+        "number_up": "INTEGER NOT NULL DEFAULT 1",
+        "print_quality": "VARCHAR",
+        "document_pages": "INTEGER",
+        "held_at": "TIMESTAMP",
+        "reprint_of": "VARCHAR",
+    })
+
+
 # Ordered schema migrations for changes create_all() cannot do (new columns,
 # renames). Index i upgrades version i -> i+1. Tables are created by create_all.
 MIGRATIONS: list[Callable[[Connection], None]] = [
     _v03_user_quotas,   # 0 -> 1 (v0.3)
     _v05_scanning,      # 1 -> 2 (v0.5)
+    _v06_printing,      # 2 -> 3 (v0.6)
 ]
 
 
@@ -191,7 +205,13 @@ class Database:
             return list(s.exec(stmt))
 
     def stale_scan_sessions(self, created_before: datetime) -> list[Job]:
+        """Scan sessions and print previews nobody finished."""
         stmt = select(Job).where(Job.status == JobStatus.OPEN, Job.created_at < created_before)
+        with self._session() as s:
+            return list(s.exec(stmt))
+
+    def expired_holds(self, held_before: datetime) -> list[Job]:
+        stmt = select(Job).where(Job.status == JobStatus.HELD, Job.held_at < held_before)
         with self._session() as s:
             return list(s.exec(stmt))
 
@@ -241,24 +261,24 @@ class Database:
 
     # --- scan presets -------------------------------------------------------
 
-    def list_presets(self, username: str) -> list[ScanPreset]:
-        """The user's own presets and the shared ones, by name."""
-        stmt = select(ScanPreset).where(
-            (ScanPreset.owner == username) | (ScanPreset.owner == "")
-        ).order_by(ScanPreset.name)
+    def list_presets(self, username: str, model=ScanPreset) -> list:
+        """The user's own presets and the shared ones, by name (scan or print)."""
+        stmt = select(model).where(
+            (model.owner == username) | (model.owner == "")
+        ).order_by(model.name)
         with self._session() as s:
             return list(s.exec(stmt))
 
-    def get_preset(self, preset_id: int) -> ScanPreset | None:
+    def get_preset(self, preset_id: int, model=ScanPreset):
         with self._session() as s:
-            return s.get(ScanPreset, preset_id)
+            return s.get(model, preset_id)
 
-    def add_preset(self, preset: ScanPreset) -> ScanPreset:
+    def add_preset(self, preset):
         return self._add(preset)
 
-    def delete_preset(self, preset_id: int) -> None:
+    def delete_preset(self, preset_id: int, model=ScanPreset) -> None:
         with self._write_lock, self._session() as s:
-            preset = s.get(ScanPreset, preset_id)
+            preset = s.get(model, preset_id)
             if preset is not None:
                 s.delete(preset)
                 s.commit()

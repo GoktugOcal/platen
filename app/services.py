@@ -10,15 +10,17 @@ import json
 import logging
 import shutil
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import UploadFile
+from starlette.datastructures import UploadFile
 
 from . import imaging, quotas
 from .config import Settings
+from .convert import ConversionError, convert_office
 from .db import Database
 from .delivery import PaperlessClient, PaperlessError
 from .devices import (
@@ -26,11 +28,13 @@ from .devices import (
     PrinterBackend,
     PrinterError,
     PrinterInfo,
+    PrintCaps,
     ScannerBackend,
     ScannerCaps,
     ScannerError,
     ScannerInfo,
     ScanOptions,
+    media_size_mm,
     source_kind,
 )
 from .devices.printers import name_from_uri, queue_name
@@ -43,6 +47,7 @@ from .models import (
     Job,
     JobKind,
     JobStatus,
+    PrintPreset,
     ScanPage,
     ScanPreset,
     User,
@@ -53,13 +58,22 @@ from .models import SupplySample
 from .pdf import (
     ALL_OFFICE_EXTENSIONS,
     EXTENSIONS,
+    IMAGE_TYPES,
+    count_pages,
     detect_office,
     detect_type,
+    heic_supported,
+    heic_to_jpeg,
     is_valid_page_range,
+    merge_to_pdf,
+    render_page,
 )
 from .users import UserError, validate_email
 
 log = logging.getLogger(__name__)
+
+EXTENSION_TYPES = {".pdf": "pdf", ".jpg": "jpeg", ".png": "png", ".txt": "text",
+                   ".heic": "heic"}
 
 DUPLEX_OPTIONS = {
     "one-sided": "One-sided",
@@ -67,7 +81,14 @@ DUPLEX_OPTIONS = {
     "two-sided-short-edge": "Two-sided (short edge)",
 }
 COLOR_OPTIONS = {"": "Printer default", "color": "Color", "monochrome": "Black & white"}
+ORIENTATION_OPTIONS = {"": "Automatic", "portrait": "Portrait", "landscape": "Landscape"}
+SCALING_OPTIONS = {"": "Automatic", "fit": "Fit to page", "none": "Actual size",
+                   "fill": "Fill the page"}
+QUALITY_OPTIONS = {"draft": "Draft", "normal": "Normal", "high": "High"}
+MAX_PRINT_FILES = 20
+PREVIEW_PAGES = 60                    # thumbnails shown on the preview page
 SCANNER_CACHE_SECONDS = 300
+PRINTER_CAPS_CACHE_SECONDS = 300
 PAPERLESS_CACHE_SECONDS = 300
 
 
@@ -90,6 +111,36 @@ class PaperlessRequest:
 class DeliveryRequest:
     email: str | None = None
     paperless: PaperlessRequest | None = None
+
+
+@dataclass
+class PrintOptions:
+    copies: int = 1
+    duplex: str = "one-sided"
+    color_mode: str = ""
+    page_range: str = ""
+    media: str = ""                   # PWG name; "" = printer default
+    orientation: str = ""
+    scaling: str = ""
+    number_up: int = 1
+    quality: str = ""
+    hold: bool = False                # wait until the user releases the job
+
+    @classmethod
+    def from_job(cls, job: Job) -> "PrintOptions":
+        return cls(copies=job.copies, duplex=job.duplex or "one-sided",
+                   color_mode=job.color_mode or "", page_range=job.page_range or "",
+                   media=job.media or "", orientation=job.orientation or "",
+                   scaling=job.scaling or "", number_up=job.number_up or 1,
+                   quality=job.print_quality or "")
+
+    @classmethod
+    def from_preset(cls, preset: "PrintPreset") -> "PrintOptions":
+        return cls(copies=preset.copies, duplex=preset.duplex or "one-sided",
+                   color_mode=preset.color_mode or "", media=preset.media or "",
+                   orientation=preset.orientation or "", scaling=preset.scaling or "",
+                   number_up=preset.number_up or 1, quality=preset.print_quality or "",
+                   hold=preset.hold)
 
 
 @dataclass
@@ -124,6 +175,8 @@ class Services:
         self.runner = runner
         self._scanner_cache: tuple[float, list[ScannerInfo]] | None = None
         self._caps_cache: dict[str, ScannerCaps] = {}
+        self._print_caps_cache: dict[str, tuple[float, PrintCaps]] = {}
+        self._prepare_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._paperless_cache: dict[str, tuple[float, dict]] = {}
         self.device_messages: list[str] = []
         self.discoverer = discoverer
@@ -303,13 +356,14 @@ class Services:
         job = self.get_job(job_id, user)
         if job.status in FINAL_STATUSES:
             raise ServiceError(f"Job is already {job.status}", 409)
+        was_open = job.status == JobStatus.OPEN
         job = self.db.update_job(job_id, status=JobStatus.CANCELLED, finished_at=utcnow())
         if job.cups_job_id:
             # Stop the printer now rather than at the runner's next poll (which also
             # cancels, harmlessly, as a fallback).
             await asyncio.to_thread(self.printers.cancel, job.cups_job_id)
-        if job.kind == JobKind.SCAN:
-            self._purge(job)
+        if job.kind == JobKind.SCAN or was_open:
+            self._purge(job)  # an unfinished scan or a discarded print preview
         return job
 
     def _purge(self, job: Job) -> None:
@@ -317,11 +371,17 @@ class Services:
         self.db.update_job(job.id, files_purged=True)
 
     def cleanup(self) -> int:
-        """Delete stored files of old jobs and abandon stale scan sessions."""
+        """Delete stored files of old jobs, abandon stale scan sessions and print
+        previews, and cancel held prints nobody released."""
         now = utcnow()
         for job in self.db.stale_scan_sessions(now - timedelta(days=1)):
+            what = "scan session" if job.kind == JobKind.SCAN else "print preview"
             self.db.update_job(job.id, status=JobStatus.CANCELLED, finished_at=now,
-                               error="scan session abandoned")
+                               error=f"{what} abandoned")
+        hours = self.settings.hold_hours
+        for job in self.db.expired_holds(now - timedelta(hours=hours)):
+            self.db.update_job(job.id, status=JobStatus.CANCELLED, finished_at=now,
+                               error=f"not released within {hours} hours")
         purged = 0
         for job in self.db.jobs_to_purge(now - timedelta(days=self.settings.retention_days)):
             self._purge(job)
@@ -333,59 +393,181 @@ class Services:
     @property
     def accepted_upload_types(self) -> list[str]:
         types = [".pdf", ".jpg", ".jpeg", ".png", ".txt"]
+        if heic_supported():
+            types += [".heic", ".heif"]
         if self.settings.office_enabled:
             types += ALL_OFFICE_EXTENSIONS
         return types
 
+    async def printer_caps(self, name: str) -> PrintCaps:
+        """Paper sizes, qualities, ... of a printer (cached for a few minutes)."""
+        cached = self._print_caps_cache.get(name)
+        if cached and time.monotonic() - cached[0] < PRINTER_CAPS_CACHE_SECONDS:
+            return cached[1]
+        try:
+            caps = await asyncio.to_thread(self.printers.capabilities, name)
+        except PrinterError as exc:
+            # Still printable with the printer's defaults; do not cache the failure.
+            log.warning("could not read the options of %s: %s", name, exc)
+            info = next((p for p in await self.list_printers() if p.name == name), None)
+            return PrintCaps(color=bool(info and info.color), duplex=bool(info and info.duplex))
+        self._print_caps_cache[name] = (time.monotonic(), caps)
+        return caps
+
+    def _check_options(self, opts: PrintOptions, caps: PrintCaps) -> PrintOptions:
+        opts.page_range = (opts.page_range or "").strip()
+        if not 1 <= opts.copies <= 99:
+            raise ServiceError("Copies must be between 1 and 99")
+        if opts.duplex not in DUPLEX_OPTIONS:
+            raise ServiceError("Invalid duplex option")
+        if opts.duplex != "one-sided" and not caps.duplex:
+            raise ServiceError("This printer cannot print on both sides")
+        if opts.color_mode not in COLOR_OPTIONS:
+            raise ServiceError("Invalid color mode")
+        if opts.color_mode == "color" and not caps.color:
+            raise ServiceError("This printer prints in black and white only")
+        if opts.page_range and not is_valid_page_range(opts.page_range):
+            raise ServiceError("Page range must look like 1-3,5")
+        if opts.media and opts.media not in caps.media:
+            raise ServiceError("This printer does not offer that paper size")
+        if opts.orientation not in ORIENTATION_OPTIONS:
+            raise ServiceError("Invalid orientation")
+        if opts.scaling not in SCALING_OPTIONS:
+            raise ServiceError("Invalid scaling")
+        if opts.number_up not in caps.number_up:
+            raise ServiceError("This printer cannot print that many pages per sheet")
+        if opts.quality and opts.quality not in caps.qualities:
+            raise ServiceError("This printer does not offer that print quality")
+        return opts
+
+    @staticmethod
+    def _option_fields(opts: PrintOptions) -> dict:
+        return dict(
+            copies=opts.copies, duplex=opts.duplex, color_mode=opts.color_mode or None,
+            page_range=opts.page_range or None, media=opts.media or None,
+            orientation=opts.orientation or None, scaling=opts.scaling or None,
+            number_up=opts.number_up, print_quality=opts.quality or None,
+        )
+
+    def _queue_print(self, job: Job, hold: bool) -> Job:
+        """Send a prepared print job to the printer, or hold it for release."""
+        if hold:
+            return self.db.update_job(job.id, status=JobStatus.HELD, held_at=utcnow())
+        job = self.db.update_job(job.id, status=JobStatus.QUEUED, held_at=None)
+        self.runner.submit(job.id)
+        return job
+
     async def create_print_job(
         self,
         user: User,
-        upload: UploadFile,
+        uploads: UploadFile | list[UploadFile] | None,
         printer: str,
-        copies: int = 1,
-        duplex: str = "one-sided",
-        color_mode: str = "",
-        page_range: str = "",
+        options: PrintOptions | None = None,
+        preview: bool = False,
+        preset_name: str | None = None,
+        share_preset: bool = False,
     ) -> Job:
+        """Print uploaded files. Several PDFs and photos become one PDF. ``preview``
+        keeps the job open on the preview page instead of printing it."""
+        opts = options or PrintOptions()
         info = await self.get_printer(printer, user)
         try:
             quotas.check(self.db, user, 1, self.settings.quota_mode)
         except quotas.QuotaExceeded as exc:
             raise ServiceError(str(exc), 403) from exc
-        if not 1 <= copies <= 99:
-            raise ServiceError("Copies must be between 1 and 99")
-        if duplex not in DUPLEX_OPTIONS:
-            raise ServiceError("Invalid duplex option")
-        if color_mode not in COLOR_OPTIONS:
-            raise ServiceError("Invalid color mode")
-        page_range = page_range.strip()
-        if page_range and not is_valid_page_range(page_range):
-            raise ServiceError("Page range must look like 1-3,5")
-        if not upload or not upload.filename:
+        caps = await self.printer_caps(info.name)
+        self._check_options(opts, caps)
+        if isinstance(uploads, UploadFile) or uploads is None:
+            uploads = [uploads] if uploads is not None else []
+        uploads = [u for u in uploads if u is not None and u.filename]
+        if not uploads:
             raise ServiceError("Choose a file to print")
+        if len(uploads) > MAX_PRINT_FILES:
+            raise ServiceError(f"Print up to {MAX_PRINT_FILES} files at once")
+        if preset_name is not None:
+            self._check_preset_name(user, preset_name, share_preset, PrintPreset)
 
         job_id = new_id()
         job_dir = self.job_dir(job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
+        page_mm = media_size_mm(opts.media or caps.media_default) or PAPER_SIZES["a4"][1:]
         try:
-            path, size = await self._store_upload(upload, job_dir)
+            path, size, filename = await self._store_uploads(uploads, job_dir, page_mm)
         except ServiceError:
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
 
         job = self.db.add_job(Job(
-            id=job_id, kind=JobKind.PRINT, status=JobStatus.QUEUED, user=user.username,
-            device=info.name, device_label=info.label,
-            filename=Path(upload.filename).name[:200], file_path=str(path), file_size=size,
-            copies=copies, duplex=duplex, color_mode=color_mode or None,
-            page_range=page_range or None,
+            id=job_id, kind=JobKind.PRINT, status=JobStatus.OPEN, user=user.username,
+            device=info.name, device_label=info.label, filename=filename,
+            file_path=str(path), file_size=size, document_pages=await self._count(path),
+            **self._option_fields(opts),
         ))
-        self.runner.submit(job.id)
-        return job
+        if preset_name is not None:
+            self.create_print_preset(user, preset_name, info.name, opts, share_preset)
+        if preview:
+            return job
+        return self._queue_print(job, opts.hold)
 
-    async def _store_upload(self, upload: UploadFile, job_dir: Path) -> tuple[Path, int]:
-        limit = self.settings.max_upload_mb * 1024 * 1024
-        tmp = job_dir / "upload.part"
+    async def _store_uploads(self, uploads: list[UploadFile], job_dir: Path,
+                             page_mm: tuple[float, float]) -> tuple[Path, int, str]:
+        """Store the upload(s); returns (file to print, total size, display name)."""
+        budget = [self.settings.max_upload_mb * 1024 * 1024]
+        first_name = Path(uploads[0].filename or "").name[:200]
+        if len(uploads) == 1:
+            path, size = await self._store_upload(uploads[0], job_dir, budget)
+            if path.suffix == ".heic":
+                jpeg = path.with_suffix(".jpg")
+                await asyncio.to_thread(self._heic_to_jpeg, path, jpeg)
+                path.unlink(missing_ok=True)
+                path = jpeg
+            return path, size, first_name
+        parts, total = [], 0
+        for index, upload in enumerate(uploads, start=1):
+            path, size = await self._store_upload(upload, job_dir, budget, f"part-{index:02d}")
+            kind = EXTENSION_TYPES.get(path.suffix)
+            if kind not in ("pdf", *IMAGE_TYPES):
+                raise ServiceError("Several files at once can only be PDFs and photos. Print "
+                                   f"{Path(upload.filename).name} on its own.", 415)
+            parts.append((path, kind))
+            total += size
+        out = job_dir / "input.pdf"
+        try:
+            await asyncio.to_thread(merge_to_pdf, parts, out, page_mm)
+        except Exception as exc:  # noqa: BLE001 - a broken file is the user's error
+            log.info("could not merge print files: %s", exc)
+            raise ServiceError(f"Could not combine the files: {exc}", 415) from exc
+        for path, _ in parts:
+            for leftover in job_dir.glob(path.stem + ".*"):
+                leftover.unlink(missing_ok=True)
+        return out, total, f"{first_name} + {len(uploads) - 1} more"[:200]
+
+    @staticmethod
+    async def _count(path: Path) -> int | None:
+        """Pages of a stored PDF or photo (None for Office and text files, or a PDF
+        pypdf cannot read; CUPS then decides)."""
+        kind = EXTENSION_TYPES.get(path.suffix)
+        if kind not in ("pdf", *IMAGE_TYPES):
+            return None
+        try:
+            return await asyncio.to_thread(count_pages, path, kind)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _heic_to_jpeg(src: Path, dst: Path) -> None:
+        try:
+            heic_to_jpeg(src, dst)
+        except Exception as exc:  # noqa: BLE001
+            raise ServiceError(f"Could not read the HEIC photo: {exc}", 415) from exc
+
+    async def _store_upload(self, upload: UploadFile, job_dir: Path,
+                            budget: list[int] | None = None,
+                            stem: str = "input") -> tuple[Path, int]:
+        """Store one upload; ``budget`` is the bytes left for all files of the job."""
+        if budget is None:
+            budget = [self.settings.max_upload_mb * 1024 * 1024]
+        tmp = job_dir / f"{stem}.part"
         size = 0
         head = b""
         with tmp.open("wb") as fh:
@@ -393,13 +575,14 @@ class Services:
                 if not head:
                     head = chunk[:4096]
                 size += len(chunk)
-                if size > limit:
+                if size > budget[0]:
                     raise ServiceError(
-                        f"File is larger than {self.settings.max_upload_mb} MB", 413
+                        f"Files are larger than {self.settings.max_upload_mb} MB", 413
                     )
                 fh.write(chunk)
+        budget[0] -= size
         if size == 0:
-            raise ServiceError("The file is empty")
+            raise ServiceError(f"{Path(upload.filename or 'The file').name} is empty")
 
         office_ext = detect_office(head, upload.filename or "")
         if office_ext:
@@ -407,15 +590,172 @@ class Services:
                 raise ServiceError(
                     "Office documents need the Platen office image. Export to PDF and "
                     "upload that, or ask the admin to switch images.", 415)
-            path = job_dir / f"input{office_ext}"
+            path = job_dir / f"{stem}{office_ext}"
         else:
             file_type = detect_type(head)
+            if file_type == "heic" and not heic_supported():
+                raise ServiceError("HEIC photos are not supported by this Platen build", 415)
             if file_type is None:
                 allowed = ", ".join(self.accepted_upload_types)
                 raise ServiceError(f"Unsupported file type. Allowed: {allowed}", 415)
-            path = job_dir / f"input{EXTENSIONS[file_type]}"
+            path = job_dir / f"{stem}{EXTENSIONS[file_type]}"
         tmp.replace(path)
         return path, size
+
+    # --- print preview, hold and release, reprint ---------------------------
+
+    def open_print(self, job_id: str, user: User) -> Job:
+        job = self.get_job(job_id, user)
+        if job.kind != JobKind.PRINT or job.status != JobStatus.OPEN:
+            raise ServiceError("This print job is no longer waiting in the preview", 409)
+        return job
+
+    @staticmethod
+    def print_file_type(job: Job) -> str | None:
+        """pdf / jpeg / png / text, or None for a not yet converted Office file."""
+        return EXTENSION_TYPES.get(Path(job.file_path or "").suffix)
+
+    async def prepare_print(self, job: Job) -> Job:
+        """Convert an Office file and count the pages, so the preview can show them."""
+        async with self._prepare_locks[job.id]:
+            job = self.db.get_job(job.id)
+            src = Path(job.file_path)
+            if self.print_file_type(job) is None:
+                out = self.job_dir(job.id) / "converted.pdf"
+                try:
+                    await asyncio.to_thread(convert_office, self.settings, src, out,
+                                            self.runner.transports.get("gotenberg"))
+                except ConversionError as exc:
+                    raise ServiceError(str(exc), 502) from exc
+                job = self.db.update_job(job.id, file_path=str(out))
+            if job.document_pages is None:
+                kind = self.print_file_type(job)
+                try:
+                    total = await asyncio.to_thread(count_pages, Path(job.file_path), kind)
+                except Exception as exc:  # noqa: BLE001 - damaged PDF
+                    raise ServiceError(f"Cannot read the document: {exc}", 415) from exc
+                if total:
+                    job = self.db.update_job(job.id, document_pages=total)
+            return job
+
+    async def print_page_preview(self, job_id: str, user: User, page: int) -> Path:
+        job = self.get_job(job_id, user)
+        if job.kind != JobKind.PRINT or not job.file_path or job.files_purged:
+            raise ServiceError("No preview for this job", 404)
+        kind = self.print_file_type(job)
+        if kind not in ("pdf", *IMAGE_TYPES):
+            raise ServiceError("No preview for this file type", 404)
+        if not 1 <= page <= (job.document_pages or 1):
+            raise ServiceError("No such page", 404)
+        out = self.job_dir(job.id) / "preview" / f"page-{page}.jpg"
+        if not out.is_file():
+            out.parent.mkdir(exist_ok=True)
+            try:
+                await asyncio.to_thread(render_page, Path(job.file_path), kind, page, out)
+            except ValueError as exc:
+                raise ServiceError(str(exc), 500) from exc
+        return out
+
+    async def submit_preview(self, job_id: str, user: User, printer: str,
+                             options: PrintOptions, preset_name: str | None = None,
+                             share_preset: bool = False) -> Job:
+        """Print (or hold) a job from the preview page with the chosen settings."""
+        job = self.open_print(job_id, user)
+        info = await self.get_printer(printer, user)
+        self._check_options(options, await self.printer_caps(info.name))
+        if preset_name is not None:
+            self.create_print_preset(user, preset_name, info.name, options, share_preset)
+        job = self.db.update_job(job.id, device=info.name, device_label=info.label,
+                                 **self._option_fields(options))
+        return self._queue_print(job, options.hold)
+
+    async def release_job(self, job_id: str, user: User) -> Job:
+        job = self.get_job(job_id, user)
+        if job.status != JobStatus.HELD:
+            raise ServiceError("This job is not waiting for release", 409)
+        owner = self.db.get_user_by_name(job.user) or user
+        if not owner.may_use_printer(job.device):
+            raise ServiceError("You may no longer print to this printer", 403)
+        return self._queue_print(job, hold=False)
+
+    async def reprint_job(self, job_id: str, user: User, printer: str | None = None,
+                          options: PrintOptions | None = None, preview: bool = False) -> Job:
+        """Print a finished job again from its stored file: as it was, or with
+        other settings (``preview`` opens the preview page first)."""
+        old, src = self.job_file(job_id, user)
+        if old.kind != JobKind.PRINT:
+            raise ServiceError("Only print jobs can be printed again")
+        if old.status not in FINAL_STATUSES:
+            raise ServiceError(f"This job is still {old.status}", 409)
+        info = await self.get_printer(printer or old.device, user)
+        try:
+            quotas.check(self.db, user, 1, self.settings.quota_mode)
+        except quotas.QuotaExceeded as exc:
+            raise ServiceError(str(exc), 403) from exc
+        opts = options or PrintOptions.from_job(old)
+        self._check_options(opts, await self.printer_caps(info.name))
+        job_id = new_id()
+        job_dir = self.job_dir(job_id)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        dst = job_dir / src.name
+        await asyncio.to_thread(shutil.copyfile, src, dst)
+        job = self.db.add_job(Job(
+            id=job_id, kind=JobKind.PRINT, status=JobStatus.OPEN, user=user.username,
+            device=info.name, device_label=info.label, filename=old.filename,
+            file_path=str(dst), file_size=dst.stat().st_size,
+            document_pages=old.document_pages, reprint_of=old.id,
+            **self._option_fields(opts),
+        ))
+        if preview:
+            return job
+        return self._queue_print(job, opts.hold)
+
+    def held_jobs(self, user: User) -> list[Job]:
+        return [j for j in self.db.list_jobs(JobKind.PRINT, JobStatus.HELD, 50,
+                                             user=user.username)]
+
+    def print_previews(self, user: User) -> list[Job]:
+        return self.db.list_jobs(JobKind.PRINT, JobStatus.OPEN, 20, user=user.username)
+
+    # --- print presets ------------------------------------------------------
+
+    def list_print_presets(self, user: User) -> list[PrintPreset]:
+        return self.db.list_presets(user.username, PrintPreset)
+
+    def get_print_preset(self, preset_id: int, user: User) -> PrintPreset:
+        preset = self.db.get_preset(preset_id, PrintPreset)
+        if preset is None or not (preset.shared or preset.owner == user.username):
+            raise ServiceError("Preset not found", 404)
+        return preset
+
+    def _check_preset_name(self, user: User, name: str, shared: bool, model) -> str:
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise ServiceError("Give the preset a name of up to 60 characters")
+        if shared and not user.is_admin:
+            raise ServiceError("Only admins can share presets", 403)
+        owner = "" if shared else user.username
+        if any(p.name.lower() == name.lower() and p.owner == owner
+               for p in self.db.list_presets(user.username, model)):
+            raise ServiceError(f"There is already a preset called {name}", 409)
+        return name
+
+    def create_print_preset(self, user: User, name: str, printer: str, opts: PrintOptions,
+                            shared: bool = False) -> PrintPreset:
+        name = self._check_preset_name(user, name, shared, PrintPreset)
+        return self.db.add_preset(PrintPreset(
+            owner="" if shared else user.username, name=name, printer=printer,
+            copies=opts.copies, duplex=opts.duplex, color_mode=opts.color_mode or None,
+            media=opts.media or None, orientation=opts.orientation or None,
+            scaling=opts.scaling or None, number_up=opts.number_up,
+            print_quality=opts.quality or None, hold=opts.hold,
+        ))
+
+    def delete_print_preset(self, preset_id: int, user: User) -> None:
+        preset = self.get_print_preset(preset_id, user)
+        if preset.shared and not user.is_admin:
+            raise ServiceError("Only admins can delete shared presets", 403)
+        self.db.delete_preset(preset.id, PrintPreset)
 
     # --- scanning -----------------------------------------------------------
 
@@ -673,15 +1013,8 @@ class Services:
 
     def create_preset(self, user: User, name: str, job: Job, output: OutputRequest,
                       deliveries: DeliveryRequest, shared: bool = False) -> ScanPreset:
-        name = name.strip()
-        if not name or len(name) > 60:
-            raise ServiceError("Give the preset a name of up to 60 characters")
-        if shared and not user.is_admin:
-            raise ServiceError("Only admins can share presets", 403)
+        name = self._check_preset_name(user, name, shared, ScanPreset)
         owner = "" if shared else user.username
-        if any(p.name.lower() == name.lower() and p.owner == owner
-               for p in self.db.list_presets(user.username)):
-            raise ServiceError(f"There is already a preset called {name}", 409)
         paperless = ""
         if deliveries.paperless is not None:
             p = deliveries.paperless

@@ -86,3 +86,13 @@ def convert_gotenberg(gotenberg_url: str, src: Path, out: Path, timeout: float =
     tmp = out.with_suffix(".tmp")
     tmp.write_bytes(response.content)
     tmp.replace(out)
+
+
+def convert_office(settings, src: Path, out: Path,
+                   transport: httpx.BaseTransport | None = None) -> None:
+    """Convert with whichever converter the settings choose."""
+    if settings.office_backend == "gotenberg":
+        convert_gotenberg(settings.gotenberg_url, src, out, settings.office_timeout, transport)
+    else:
+        convert_libreoffice(settings.libreoffice, src, out,
+                            settings.data_dir / "cache" / "libreoffice", settings.office_timeout)

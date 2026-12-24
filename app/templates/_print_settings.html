@@ -1,0 +1,33 @@
+{# Printer, its options, hold and "save as preset": shared by the print form and the preview. #}
+<label>Printer
+  <select name="printer" required
+          hx-get="/print/options" hx-trigger="change" hx-target="#print-options"
+          hx-swap="outerHTML" hx-include="#print-options, [name='printer']">
+    {% for p in printers %}
+    <option value="{{ p.name }}" {% if printer and p.name == printer.name %}selected{% endif %}>{{ p.label }}{% if p.state == "stopped" %} (stopped){% endif %}</option>
+    {% endfor %}
+  </select>
+</label>
+{% if caps %}{% include "_print_options.html" %}{% endif %}
+<div class="hold-option">
+  <label>
+    <input type="checkbox" name="hold" value="1" {% if values.hold %}checked{% endif %}>
+    {{ icon("hand") }}Hold until I release it
+  </label>
+  <p class="muted small">The job waits in Platen. Release it from your phone when you are at the printer.</p>
+</div>
+<fieldset class="preset-fieldset">
+  <legend>Preset</legend>
+  <label>
+    <input type="checkbox" name="save_preset" value="1" data-reveals="preset-box">
+    {{ icon("bookmark") }}Save these settings as a preset
+  </label>
+  <div id="preset-box" hidden>
+    <label><span class="muted">Name</span>
+      <input type="text" name="preset_name" maxlength="60" placeholder="Two-sided, 2 per sheet">
+    </label>
+    {% if user.is_admin %}
+    <label><input type="checkbox" name="share_preset" value="1">Share with everyone</label>
+    {% endif %}
+  </div>
+</fieldset>
