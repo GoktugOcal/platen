@@ -17,11 +17,12 @@ from urllib.parse import urlparse
 
 from fastapi import UploadFile
 
-from . import quotas
+from . import imaging, quotas
 from .config import Settings
 from .db import Database
 from .delivery import PaperlessClient, PaperlessError
 from .devices import (
+    PAPER_SIZES,
     PrinterBackend,
     PrinterError,
     PrinterInfo,
@@ -29,6 +30,8 @@ from .devices import (
     ScannerCaps,
     ScannerError,
     ScannerInfo,
+    ScanOptions,
+    source_kind,
 )
 from .devices.printers import name_from_uri, queue_name
 from .jobs import JobRunner, deliver
@@ -41,6 +44,7 @@ from .models import (
     JobKind,
     JobStatus,
     ScanPage,
+    ScanPreset,
     User,
     new_id,
     utcnow,
@@ -52,7 +56,6 @@ from .pdf import (
     detect_office,
     detect_type,
     is_valid_page_range,
-    make_thumbnail,
 )
 from .users import UserError, validate_email
 
@@ -87,6 +90,21 @@ class PaperlessRequest:
 class DeliveryRequest:
     email: str | None = None
     paperless: PaperlessRequest | None = None
+
+
+@dataclass
+class OutputRequest:
+    format: str = "pdf"               # pdf | jpeg | png
+    quality: int | None = None        # None = keep the scanned JPEGs as they are
+    skip_blank: bool = False
+
+
+def _crop_text(crop) -> str | None:
+    return ",".join(f"{v:.4f}" for v in crop) if crop else None
+
+
+def _page_image(page: ScanPage) -> imaging.PageImage:
+    return imaging.PageImage(Path(page.path), page.rotation, page.crop_box)
 
 
 class Services:
@@ -401,19 +419,46 @@ class Services:
 
     # --- scanning -----------------------------------------------------------
 
-    async def create_scan_session(self, user: User, device: str, dpi: int, mode: str) -> Job:
+    async def create_scan_session(self, user: User, device: str, dpi: int, mode: str,
+                                  source: str | None = None, paper_size: str | None = None,
+                                  preset_id: int | None = None) -> Job:
         scanner = await self.get_scanner(device)
         caps = await self.scanner_caps(device)
         if caps.resolutions and dpi not in caps.resolutions:
             raise ServiceError(f"Resolution {dpi} DPI is not supported by this scanner")
         if caps.modes and mode not in caps.modes:
             raise ServiceError(f"Mode {mode} is not supported by this scanner")
+        source = source or caps.default_source()
+        if source and caps.sources and source not in caps.sources:
+            raise ServiceError(f"Source {source} is not available on this scanner")
+        if paper_size and paper_size not in caps.paper_sizes():
+            label = PAPER_SIZES[paper_size][0] if paper_size in PAPER_SIZES else paper_size
+            raise ServiceError(f"Paper size {label} does not fit this scanner")
         job = self.db.add_job(Job(
             kind=JobKind.SCAN, status=JobStatus.OPEN, user=user.username, device=scanner.id,
-            device_label=scanner.label, dpi=dpi, color_mode=mode, started_at=utcnow(),
+            device_label=scanner.label, dpi=dpi, color_mode=mode, scan_source=source,
+            paper_size=paper_size or None, preset_id=preset_id, started_at=utcnow(),
         ))
         self.job_dir(job.id).mkdir(parents=True, exist_ok=True)
         return job
+
+    async def start_from_preset(self, user: User, preset_id: int,
+                                device: str | None = None) -> Job:
+        """Open a scan session with a preset's settings. Settings the scanner cannot do
+        fall back to its defaults, so a preset survives a scanner change."""
+        preset = self.get_preset(preset_id, user)
+        scanners = await self.list_scanners()
+        if not scanners:
+            raise ServiceError("No scanners found", 404)
+        ids = [x.id for x in scanners]
+        chosen = next((d for d in (preset.device, device) if d and d in ids), ids[0])
+        caps = await self.scanner_caps(chosen)
+        dpi = preset.dpi if preset.dpi in caps.resolutions else caps.default_resolution()
+        mode = preset.color_mode if preset.color_mode in caps.modes else caps.default_mode()
+        source = preset.scan_source if preset.scan_source in caps.sources else None
+        paper = preset.paper_size if preset.paper_size in caps.paper_sizes() else None
+        return await self.create_scan_session(user, chosen, dpi, mode, source, paper,
+                                              preset_id=preset.id)
 
     def open_scan(self, job_id: str, user: User) -> Job:
         job = self.get_job(job_id, user)
@@ -426,45 +471,149 @@ class Services:
     def open_sessions(self, user: User) -> list[Job]:
         return self.db.list_jobs(JobKind.SCAN, JobStatus.OPEN, 10, user=user.username)
 
+    async def _scan_options(self, job: Job) -> ScanOptions:
+        width = height = None
+        if job.paper_size:
+            caps = await self.scanner_caps(job.device)
+            width, height = caps.area(job.paper_size)
+        return ScanOptions(job.dpi, job.color_mode, job.scan_source, width, height)
+
+    async def _store_page(self, job: Job, image: Path, replace: ScanPage | None = None
+                          ) -> ScanPage:
+        """Thumbnail and blank check for a freshly scanned image, then save the page."""
+        page_key = image.stem.removeprefix("page-")
+        thumb = image.with_name(f"thumb-{page_key}.jpg")
+        await asyncio.to_thread(imaging.thumbnail, imaging.PageImage(image), thumb)
+        blank = await asyncio.to_thread(imaging.is_blank, image, job.dpi)
+        if replace is not None:
+            self._remove_page_files(replace)
+            return self.db.update_page(replace.id, path=str(image), thumb_path=str(thumb),
+                                       blank=blank, rotation=0, crop=None,
+                                       created_at=utcnow())
+        return self.db.add_page(job.id, str(image), str(thumb), blank=blank)
+
+    @staticmethod
+    def _remove_page_files(page: ScanPage) -> None:
+        Path(page.path).unlink(missing_ok=True)
+        Path(page.thumb_path).unlink(missing_ok=True)
+        for preview in Path(page.path).parent.glob(f"preview-{page.id}-*.jpg"):
+            preview.unlink(missing_ok=True)
+
+    def _device_lock(self, job: Job) -> asyncio.Lock:
+        lock = self.runner.device_lock(job.device)
+        if lock.locked():
+            raise ServiceError("The scanner is busy. Try again when the current scan finishes.",
+                               409)
+        return lock
+
     async def scan_page(self, job_id: str, user: User,
                         replace_page_id: str | None = None) -> ScanPage:
+        """Scan one page (one sheet from a one-sided feeder)."""
         job = self.open_scan(job_id, user)
+        if source_kind(job.scan_source) == "duplex":
+            raise ServiceError("Two-sided scans read the whole feeder; use Scan from feeder",
+                               409)
         old = None
         if replace_page_id:
             old = self.db.get_page(job_id, replace_page_id)
             if old is None:
                 raise ServiceError("Page not found", 404)
-        lock = self.runner.device_lock(job.device)
-        if lock.locked():
-            raise ServiceError("The scanner is busy. Try again when the current scan finishes.",
-                               409)
+        lock = self._device_lock(job)
         job_dir = self.job_dir(job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
-        page_key = new_id()
-        image = job_dir / f"page-{page_key}.jpg"
-        thumb = job_dir / f"thumb-{page_key}.jpg"
+        image = job_dir / f"page-{new_id()}.jpg"
+        options = await self._scan_options(job)
         async with lock:
             try:
-                await asyncio.to_thread(self.scanners.scan, job.device, job.dpi, job.color_mode,
-                                        image)
+                await asyncio.to_thread(self.scanners.scan, job.device, options, image)
             except ScannerError as exc:
                 raise ServiceError(f"Scan failed: {exc}", 502) from exc
-        await asyncio.to_thread(make_thumbnail, image, thumb)
-        if old is not None:
-            Path(old.path).unlink(missing_ok=True)
-            Path(old.thumb_path).unlink(missing_ok=True)
-            return self.db.update_page(old.id, path=str(image), thumb_path=str(thumb),
-                                       created_at=utcnow())
-        return self.db.add_page(job_id, str(image), str(thumb))
+        return await self._store_page(job, image, old)
+
+    async def scan_feeder(self, job_id: str, user: User) -> list[ScanPage]:
+        """Scan every sheet in the document feeder (one page on a flatbed)."""
+        job = self.open_scan(job_id, user)
+        if source_kind(job.scan_source) == "flatbed":
+            return [await self.scan_page(job_id, user)]
+        lock = self._device_lock(job)
+        batch_dir = self.job_dir(job_id) / f"batch-{new_id()}"
+        options = await self._scan_options(job)
+        try:
+            async with lock:
+                try:
+                    images = await asyncio.to_thread(self.scanners.scan_batch, job.device,
+                                                     options, batch_dir)
+                except ScannerError as exc:
+                    raise ServiceError(f"Scan failed: {exc}", 502) from exc
+            pages = []
+            for image in images:
+                target = self.job_dir(job_id) / f"page-{new_id()}.jpg"
+                image.replace(target)
+                pages.append(await self._store_page(job, target))
+            return pages
+        finally:
+            shutil.rmtree(batch_dir, ignore_errors=True)
 
     def delete_page(self, job_id: str, page_id: str, user: User) -> None:
         self.open_scan(job_id, user)
+        page = self._page(job_id, page_id)
+        self._remove_page_files(page)
+        self.db.delete_page(page.id)
+
+    def _page(self, job_id: str, page_id: str) -> ScanPage:
         page = self.db.get_page(job_id, page_id)
         if page is None:
             raise ServiceError("Page not found", 404)
-        Path(page.path).unlink(missing_ok=True)
-        Path(page.thumb_path).unlink(missing_ok=True)
-        self.db.delete_page(page.id)
+        return page
+
+    async def _rethumb(self, page: ScanPage) -> None:
+        await asyncio.to_thread(imaging.thumbnail, _page_image(page), Path(page.thumb_path))
+
+    async def rotate_page(self, job_id: str, page_id: str, user: User,
+                          degrees: int = 90) -> ScanPage:
+        """Turn a page clockwise by ``degrees`` (a multiple of 90; negative turns left)."""
+        self.open_scan(job_id, user)
+        if degrees % 90:
+            raise ServiceError("Pages rotate in steps of 90 degrees")
+        page = self._page(job_id, page_id)
+        crop = imaging.rotate_crop(page.crop_box, degrees % 360)
+        page = self.db.update_page(page.id, rotation=(page.rotation + degrees) % 360,
+                                   crop=_crop_text(crop))
+        await self._rethumb(page)
+        return page
+
+    async def crop_page(self, job_id: str, page_id: str, user: User,
+                        crop: imaging.Crop | None = None, auto: bool = False) -> ScanPage:
+        """Set the crop box (fractions of the rotated page), fit it to the content
+        (``auto``), or remove it (``crop`` None)."""
+        job = self.open_scan(job_id, user)
+        page = self._page(job_id, page_id)
+        if auto:
+            crop = await asyncio.to_thread(imaging.content_box, _page_image(page), job.dpi)
+            if crop is None:
+                raise ServiceError("Nothing to crop to: the page looks empty")
+        elif crop is not None and not imaging.valid_crop(crop):
+            raise ServiceError("The crop area is outside the page or too small")
+        page = self.db.update_page(page.id, crop=_crop_text(crop))
+        await self._rethumb(page)
+        return page
+
+    def move_page(self, job_id: str, page_id: str, user: User, offset: int) -> None:
+        self.open_scan(job_id, user)
+        ids = [p.id for p in self.db.list_pages(job_id)]
+        if page_id not in ids:
+            raise ServiceError("Page not found", 404)
+        i = ids.index(page_id)
+        j = min(max(i + offset, 0), len(ids) - 1)
+        ids.insert(j, ids.pop(i))
+        self.db.reorder_pages(job_id, ids)
+
+    def reorder_pages(self, job_id: str, user: User, page_ids: list[str]) -> None:
+        self.open_scan(job_id, user)
+        try:
+            self.db.reorder_pages(job_id, page_ids)
+        except ValueError as exc:
+            raise ServiceError("The new order must list every page exactly once") from exc
 
     def page_thumb(self, job_id: str, page_id: str, user: User) -> Path:
         self.get_job(job_id, user)
@@ -473,17 +622,84 @@ class Services:
             raise ServiceError("Page not found", 404)
         return Path(page.thumb_path)
 
-    async def finish_scan(self, job_id: str, user: User,
-                          deliveries: DeliveryRequest | None = None) -> Job:
+    async def page_preview(self, job_id: str, page_id: str, user: User) -> Path:
+        """A larger, rotated but uncropped view of the page for the crop tool."""
         self.open_scan(job_id, user)
-        if not self.db.list_pages(job_id):
+        page = self._page(job_id, page_id)
+        preview = Path(page.path).with_name(f"preview-{page.id}-{page.rotation}.jpg")
+        if not preview.is_file():
+            await asyncio.to_thread(imaging.thumbnail, _page_image(page), preview, 1000, False)
+        return preview
+
+    async def finish_scan(self, job_id: str, user: User,
+                          deliveries: DeliveryRequest | None = None,
+                          output: OutputRequest | None = None,
+                          save_preset: str | None = None, share_preset: bool = False) -> Job:
+        job = self.open_scan(job_id, user)
+        output = output or OutputRequest()
+        deliveries = deliveries or DeliveryRequest()
+        pages = self.db.list_pages(job_id)
+        if not pages:
             raise ServiceError("Scan at least one page first", 409)
-        rows = self._delivery_rows(job_id, user, deliveries or DeliveryRequest())
+        if output.format not in imaging.OUTPUT_FORMATS:
+            raise ServiceError(f"Unknown output format {output.format}")
+        if output.quality not in imaging.QUALITY_LEVELS:
+            raise ServiceError("Quality must be one of: original, 60, 40")
+        if output.skip_blank and all(p.blank for p in pages):
+            raise ServiceError("Every page is blank. Turn off Skip blank pages to keep them.",
+                               409)
+        if deliveries.paperless is not None and output.format != "pdf":
+            raise ServiceError("Paperless needs a PDF. Choose PDF as the output format.")
+        rows = self._delivery_rows(job_id, user, deliveries)
+        if save_preset is not None:
+            self.create_preset(user, save_preset, job, output, deliveries, share_preset)
         for row in rows:
             self.db.add_delivery(row)
-        job = self.db.update_job(job_id, status=JobStatus.QUEUED)
+        job = self.db.update_job(job_id, status=JobStatus.QUEUED, output_format=output.format,
+                                 quality=output.quality, skip_blank=output.skip_blank)
         self.runner.submit(job.id)
         return job
+
+    # --- scan presets -------------------------------------------------------
+
+    def list_presets(self, user: User) -> list[ScanPreset]:
+        return self.db.list_presets(user.username)
+
+    def get_preset(self, preset_id: int, user: User) -> ScanPreset:
+        preset = self.db.get_preset(preset_id)
+        if preset is None or not (preset.shared or preset.owner == user.username):
+            raise ServiceError("Preset not found", 404)
+        return preset
+
+    def create_preset(self, user: User, name: str, job: Job, output: OutputRequest,
+                      deliveries: DeliveryRequest, shared: bool = False) -> ScanPreset:
+        name = name.strip()
+        if not name or len(name) > 60:
+            raise ServiceError("Give the preset a name of up to 60 characters")
+        if shared and not user.is_admin:
+            raise ServiceError("Only admins can share presets", 403)
+        owner = "" if shared else user.username
+        if any(p.name.lower() == name.lower() and p.owner == owner
+               for p in self.db.list_presets(user.username)):
+            raise ServiceError(f"There is already a preset called {name}", 409)
+        paperless = ""
+        if deliveries.paperless is not None:
+            p = deliveries.paperless
+            paperless = json.dumps({"title": p.title, "tags": p.tags,
+                                    "correspondent": p.correspondent,
+                                    "document_type": p.document_type})
+        return self.db.add_preset(ScanPreset(
+            owner=owner, name=name, device=job.device, dpi=job.dpi, color_mode=job.color_mode,
+            scan_source=job.scan_source, paper_size=job.paper_size,
+            output_format=output.format, quality=output.quality,
+            skip_blank=output.skip_blank, email=deliveries.email or "", paperless=paperless,
+        ))
+
+    def delete_preset(self, preset_id: int, user: User) -> None:
+        preset = self.get_preset(preset_id, user)
+        if preset.shared and not user.is_admin:
+            raise ServiceError("Only admins can delete shared presets", 403)
+        self.db.delete_preset(preset.id)
 
     # --- statistics and supplies --------------------------------------------
 

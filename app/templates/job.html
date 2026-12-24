@@ -13,7 +13,8 @@
     </div>
     <div class="page-actions">
       {% if job.status == "done" and job.kind == "scan" and not job.files_purged %}
-        <a href="/jobs/{{ job.id }}/file" role="button" download>{{ icon("download") }}Download PDF</a>
+        {% set ext = (job.filename or "").rsplit(".", 1)[-1] | upper %}
+        <a href="/jobs/{{ job.id }}/file" role="button" download>{{ icon("download") }}Download {{ ext if ext in ("PDF", "ZIP", "JPG", "PNG") else "file" }}</a>
       {% endif %}
       {% if active %}
       <form method="post" action="/jobs/{{ job.id }}/cancel" data-confirm="Cancel this job?">
@@ -24,7 +25,7 @@
   </div>
 
   {% if job.error %}<p class="error" role="alert">{{ icon("circle-alert") }}<span>{{ job.error }}</span></p>{% endif %}
-  {% if active %}<p class="notice"><span aria-busy="true">{{ "Printing…" if job.kind == "print" else "Building the PDF…" }}</span></p>{% endif %}
+  {% if active %}<p class="notice"><span aria-busy="true">{{ "Printing…" if job.kind == "print" else "Making the file…" }}</span></p>{% endif %}
 
   <div class="cols">
     <section class="card">
@@ -43,6 +44,9 @@
           {% else %}
           <tr><th>Resolution</th><td>{{ job.dpi }} DPI</td></tr>
           <tr><th>Mode</th><td>{{ job.color_mode }}</td></tr>
+          {% if job.scan_source %}<tr><th>Source</th><td>{{ source_label(job.scan_source) }}</td></tr>{% endif %}
+          {% if job.paper_size in PAPER_SIZES %}<tr><th>Paper size</th><td>{{ PAPER_SIZES[job.paper_size][0] }}</td></tr>{% endif %}
+          {% if job.output_format %}<tr><th>Saved as</th><td>{{ OUTPUT_FORMATS.get(job.output_format, job.output_format) }}{% if job.quality %} · {{ QUALITY_LEVELS.get(job.quality, "") | lower }}{% endif %}{% if job.skip_blank %} · blank pages left out{% endif %}</td></tr>{% endif %}
           {% endif %}
           <tr><th>User</th><td>{{ job.user }}</td></tr>
           <tr><th>Created</th><td>{{ job.created_at | localtime }}</td></tr>
@@ -55,7 +59,7 @@
 
     <section class="card">
       <div class="card-header"><div><h2 class="card-title">Deliveries</h2>
-        <p class="card-description">Where the PDF was sent</p></div></div>
+        <p class="card-description">Where the scan was sent</p></div></div>
       {% if deliveries %}
       {% for d in deliveries %}
       <div class="delivery">

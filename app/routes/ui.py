@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -12,12 +13,15 @@ from fastapi.templating import Jinja2Templates
 
 from .. import __version__
 from ..auth import COOKIE_NAME, set_session_cookie
+from ..devices import PAPER_SIZES, source_kind, source_label
 from ..icons import icon
+from ..imaging import OUTPUT_FORMATS, QUALITY_LEVELS
 from ..models import ACTIVE_STATUSES, DeliveryStatus, JobKind, JobStatus, Role, User
 from ..services import (
     COLOR_OPTIONS,
     DUPLEX_OPTIONS,
     DeliveryRequest,
+    OutputRequest,
     PaperlessRequest,
     ServiceError,
     Services,
@@ -65,6 +69,8 @@ templates.env.globals.update(
     icon=icon, app_version=__version__,
     DUPLEX_OPTIONS=DUPLEX_OPTIONS, COLOR_OPTIONS=COLOR_OPTIONS, JobStatus=JobStatus,
     ACTIVE_STATUSES=ACTIVE_STATUSES, DeliveryStatus=DeliveryStatus,
+    PAPER_SIZES=PAPER_SIZES, OUTPUT_FORMATS=OUTPUT_FORMATS, QUALITY_LEVELS=QUALITY_LEVELS,
+    source_kind=source_kind, source_label=source_label,
 )
 
 
@@ -147,7 +153,7 @@ async def print_submit(
 
 @router.get("/scan")
 async def scan_page(request: Request, device: str | None = None, refresh: bool = False):
-    s = svc(request)
+    s, user = svc(request), current_user(request)
     scanners = await s.list_scanners(refresh=refresh)
     selected = next((x for x in scanners if x.id == device), scanners[0] if scanners else None)
     caps, error = None, None
@@ -157,14 +163,41 @@ async def scan_page(request: Request, device: str | None = None, refresh: bool =
         except ServiceError as exc:
             error = exc.message
     return render(request, "scan.html", scanners=scanners, selected=selected, caps=caps,
-                  error=error, sessions=s.open_sessions(current_user(request)))
+                  error=error, sessions=s.open_sessions(user), presets=s.list_presets(user))
 
 
 @router.post("/scan")
 async def scan_start(request: Request, device: str = Form(...), dpi: int = Form(...),
-                     mode: str = Form(...)):
-    job = await svc(request).create_scan_session(current_user(request), device, dpi, mode)
+                     mode: str = Form(...), source: str = Form(""),
+                     paper_size: str = Form("")):
+    job = await svc(request).create_scan_session(current_user(request), device, dpi, mode,
+                                                 source or None, paper_size or None)
     return redirect(f"/scan/{job.id}")
+
+
+@router.post("/scan/presets/{preset_id}/start")
+async def scan_preset_start(request: Request, preset_id: int, device: str = Form("")):
+    job = await svc(request).start_from_preset(current_user(request), preset_id,
+                                               device or None)
+    return redirect(f"/scan/{job.id}")
+
+
+@router.post("/scan/presets/{preset_id}/delete")
+async def scan_preset_delete(request: Request, preset_id: int):
+    svc(request).delete_preset(preset_id, current_user(request))
+    return redirect("/scan")
+
+
+def _finish_defaults(s: Services, job, user: User) -> dict:
+    """Finish-form values: from the session's preset, else the plain defaults."""
+    values = {"format": "pdf", "quality": None, "skip_blank": False,
+              "email": False, "email_to": user.email, "paperless": False}
+    preset = s.db.get_preset(job.preset_id) if job.preset_id else None
+    if preset is not None:
+        values.update(format=preset.output_format, quality=preset.quality,
+                      skip_blank=preset.skip_blank, email=bool(preset.email),
+                      email_to=preset.email or user.email, paperless=bool(preset.paperless))
+    return values
 
 
 def _session_page(request: Request, job_id: str, status_code: int = 200,
@@ -173,7 +206,8 @@ def _session_page(request: Request, job_id: str, status_code: int = 200,
     job = s.get_job(job_id, user)
     return render(request, "scan_session.html", status_code=status_code, job=job,
                   pages=s.db.list_pages(job_id), error=error,
-                  default_email=user.email,
+                  finish=_finish_defaults(s, job, user),
+                  preset=s.db.get_preset(job.preset_id) if job.preset_id else None,
                   paperless_ready=bool(user.paperless_token
                                        or request.app.state.settings.paperless_token))
 
@@ -208,6 +242,22 @@ async def scan_add_page(request: Request, job_id: str):
                                  lambda: svc(request).scan_page(job_id, user))
 
 
+@router.post("/scan/{job_id}/feeder")
+async def scan_feeder(request: Request, job_id: str):
+    user = current_user(request)
+    return await _pages_fragment(request, job_id,
+                                 lambda: svc(request).scan_feeder(job_id, user))
+
+
+@router.post("/scan/{job_id}/pages/order")
+async def scan_order_pages(request: Request, job_id: str):
+    form = await request.form()
+    ids = [str(v) for v in form.getlist("page")]
+    user = current_user(request)
+    return await _pages_fragment(request, job_id,
+                                 lambda: svc(request).reorder_pages(job_id, user, ids))
+
+
 @router.post("/scan/{job_id}/pages/{page_id}/rescan")
 async def scan_rescan_page(request: Request, job_id: str, page_id: str):
     user = current_user(request)
@@ -223,6 +273,21 @@ async def scan_delete_page(request: Request, job_id: str, page_id: str):
                                  lambda: svc(request).delete_page(job_id, page_id, user))
 
 
+@router.post("/scan/{job_id}/pages/{page_id}/rotate")
+async def scan_rotate_page(request: Request, job_id: str, page_id: str,
+                           degrees: int = Form(90)):
+    user = current_user(request)
+    return await _pages_fragment(
+        request, job_id, lambda: svc(request).rotate_page(job_id, page_id, user, degrees))
+
+
+@router.post("/scan/{job_id}/pages/{page_id}/move")
+async def scan_move_page(request: Request, job_id: str, page_id: str, offset: int = Form(...)):
+    user = current_user(request)
+    return await _pages_fragment(
+        request, job_id, lambda: svc(request).move_page(job_id, page_id, user, offset))
+
+
 @router.get("/scan/{job_id}/pages/{page_id}/thumb")
 async def scan_thumb(request: Request, job_id: str, page_id: str):
     path = svc(request).page_thumb(job_id, page_id, current_user(request))
@@ -230,16 +295,68 @@ async def scan_thumb(request: Request, job_id: str, page_id: str):
                         headers={"Cache-Control": "private, max-age=3600"})
 
 
+@router.get("/scan/{job_id}/pages/{page_id}/preview")
+async def scan_preview(request: Request, job_id: str, page_id: str):
+    path = await svc(request).page_preview(job_id, page_id, current_user(request))
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=3600"})
+
+
+def _crop_page(request: Request, job_id: str, page_id: str, status_code: int = 200,
+               error: str | None = None) -> HTMLResponse:
+    s, user = svc(request), current_user(request)
+    job = s.open_scan(job_id, user)
+    pages = s.db.list_pages(job_id)
+    page = next((p for p in pages if p.id == page_id), None)
+    if page is None:
+        raise ServiceError("Page not found", 404)
+    return render(request, "scan_crop.html", status_code=status_code, job=job, page=page,
+                  number=pages.index(page) + 1, crop=page.crop_box or (0, 0, 1, 1),
+                  error=error)
+
+
+@router.get("/scan/{job_id}/pages/{page_id}/crop")
+async def scan_crop_form(request: Request, job_id: str, page_id: str):
+    return _crop_page(request, job_id, page_id)
+
+
+@router.post("/scan/{job_id}/pages/{page_id}/crop")
+async def scan_crop(request: Request, job_id: str, page_id: str):
+    form = await request.form()
+    action = form.get("action", "apply")
+    s, user = svc(request), current_user(request)
+    try:
+        if action == "auto":
+            await s.crop_page(job_id, page_id, user, auto=True)
+            return redirect(f"/scan/{job_id}/pages/{page_id}/crop")
+        if action == "reset":
+            await s.crop_page(job_id, page_id, user, None)
+        else:
+            try:
+                box = tuple(float(form.get(k, "")) for k in ("left", "top", "right", "bottom"))
+            except ValueError:
+                raise ServiceError("Draw the area to keep on the page first") from None
+            full = box == (0.0, 0.0, 1.0, 1.0)
+            await s.crop_page(job_id, page_id, user, None if full else box)
+    except ServiceError as exc:
+        return _crop_page(request, job_id, page_id, exc.status_code, exc.message)
+    return redirect(f"/scan/{job_id}")
+
+
 @router.get("/scan/{job_id}/paperless-fields")
 async def scan_paperless_fields(request: Request, job_id: str):
     """Lazy-loaded so a slow Paperless never delays the scan page."""
     s, user = svc(request), current_user(request)
-    s.get_job(job_id, user)
+    job = s.get_job(job_id, user)
     try:
         meta, error = await s.paperless_metadata(user), None
     except ServiceError as exc:
         meta, error = None, exc.message
-    return render(request, "_paperless_fields.html", meta=meta, error=error)
+    chosen = {}
+    preset = s.db.get_preset(job.preset_id) if job.preset_id else None
+    if preset is not None and preset.paperless:
+        chosen = json.loads(preset.paperless)
+    return render(request, "_paperless_fields.html", meta=meta, error=error, chosen=chosen)
 
 
 def _int_or_none(value) -> int | None:
@@ -264,8 +381,13 @@ async def scan_finish(request: Request, job_id: str):
             correspondent=_int_or_none(form.get("pl_correspondent")),
             document_type=_int_or_none(form.get("pl_document_type")),
         )
+    output = OutputRequest(format=str(form.get("format", "pdf")),
+                           quality=_int_or_none(form.get("quality")),
+                           skip_blank=bool(form.get("skip_blank")))
+    preset_name = str(form.get("preset_name", "")) if form.get("save_preset") else None
     try:
-        await svc(request).finish_scan(job_id, current_user(request), req)
+        await svc(request).finish_scan(job_id, current_user(request), req, output,
+                                       preset_name, bool(form.get("share_preset")))
     except ServiceError as exc:
         return _session_page(request, job_id, exc.status_code, exc.message)
     return redirect(f"/jobs/{job_id}")

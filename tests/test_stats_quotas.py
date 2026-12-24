@@ -191,5 +191,6 @@ def test_migration_from_v02(tmp_path, printers, scanners):
         me = c.get("/api/me").json()
         assert me["quota_pages"] == 0 and me["quota_period"] == "month"
     con = sqlite3.connect(db)
-    assert con.execute("SELECT version FROM schema_version").fetchone() == (1,)
+    from app.db import MIGRATIONS
+    assert con.execute("SELECT version FROM schema_version").fetchone() == (len(MIGRATIONS),)
     con.close()

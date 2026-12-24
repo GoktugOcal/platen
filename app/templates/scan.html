@@ -4,7 +4,7 @@
 <div class="page-header">
   <div>
     <h1>Scan</h1>
-    <p>Scan page by page from the glass, then make one PDF to download, email or file in Paperless.</p>
+    <p>Scan from the glass or the document feeder, then make one PDF or a set of images to download, email or file in Paperless.</p>
   </div>
   <div class="page-actions">
     <a href="/scan?refresh=1{% if selected %}&device={{ selected.id | urlencode }}{% endif %}" class="btn outline small">{{ icon("refresh-cw") }}Search for scanners again</a>
@@ -25,7 +25,8 @@
   <p class="notice">{{ icon("info") }}<span>No scanners found. Make sure the scanner is on and on the same network,
     then <a href="/scan?refresh=1">search again</a>.</span></p>
 {% else %}
-<section class="card" style="max-width: 40rem">
+<div class="cols">
+<section class="card">
   <div class="card-header"><div><h2 class="card-title">New scan</h2>
     <p class="card-description">200 DPI is enough for documents. Use 300 DPI or higher for photos or small print.</p></div></div>
   <form method="post" action="/scan">
@@ -37,6 +38,15 @@
       </select>
     </label>
     {% if caps %}
+    {% if caps.sources | length > 1 %}
+    <label>Scan from
+      <select name="source">
+        {% for source in caps.sources %}
+        <option value="{{ source }}" {% if source == caps.default_source() %}selected{% endif %}>{{ source_label(source) }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
     <div class="grid-2">
       <label>Resolution
         <select name="dpi">
@@ -53,6 +63,16 @@
         </select>
       </label>
     </div>
+    {% if caps.paper_sizes() %}
+    <label>Paper size
+      <select name="paper_size">
+        <option value="">Whole scan area</option>
+        {% for key in caps.paper_sizes() %}
+        <option value="{{ key }}">{{ PAPER_SIZES[key][0] }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
     {% endif %}
     {% if error %}<p class="error" role="alert">{{ icon("circle-alert") }}<span>{{ error }}</span></p>{% endif %}
     <div class="form-actions">
@@ -60,5 +80,39 @@
     </div>
   </form>
 </section>
+
+<section class="card">
+  <div class="card-header"><div><h2 class="card-title">Presets</h2>
+    <p class="card-description">Saved settings and destinations. Save one when you finish a scan.</p></div></div>
+  {% if presets %}
+  <ul class="presets">
+    {% for p in presets %}
+    <li>
+      <form method="post" action="/scan/presets/{{ p.id }}/start" class="preset-start">
+        {% if selected %}<input type="hidden" name="device" value="{{ selected.id }}">{% endif %}
+        <button type="submit" class="outline" title="Start a scan with {{ p.name }}">
+          {{ icon("play") }}<span class="preset-name">{{ p.name }}</span>
+        </button>
+      </form>
+      <span class="muted small preset-summary">
+        {{ p.dpi }} DPI · {{ p.color_mode }}{% if p.scan_source and source_kind(p.scan_source) != "flatbed" %} · {{ source_label(p.scan_source) }}{% endif %}
+        {% if p.paper_size and p.paper_size in PAPER_SIZES %} · {{ PAPER_SIZES[p.paper_size][0] }}{% endif %}
+        · {{ OUTPUT_FORMATS.get(p.output_format, p.output_format) }}
+        {% if p.email %} · email{% endif %}{% if p.paperless %} · Paperless{% endif %}
+        {% if p.shared %} · <span class="badge">Shared</span>{% endif %}
+      </span>
+      {% if not p.shared or user.is_admin %}
+      <form method="post" action="/scan/presets/{{ p.id }}/delete" data-confirm="Delete the preset {{ p.name }}?">
+        <button type="submit" class="small outline icon-btn" title="Delete {{ p.name }}" aria-label="Delete preset {{ p.name }}">{{ icon("trash-2") }}</button>
+      </form>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <div class="empty">{{ icon("bookmark", size=22) }}<p>No presets yet.</p></div>
+  {% endif %}
+</section>
+</div>
 {% endif %}
 {% endblock %}

@@ -8,8 +8,9 @@ document routing (email, Paperless-ngx) on top of **CUPS** and **SANE**, in one 
 that runs comfortably on a Raspberry Pi. It does not ship its own printer drivers or
 protocol code.
 
-> **Status: v0.4.** Multiple users, printing (including Office documents) and scanning to
-> PDF, scan-to-email, Paperless-ngx upload, automatic printer and scanner discovery, a job
+> **Status: v0.5.** Multiple users, printing (including Office documents), scanning from
+> the glass or the document feeder with page tools, PDF or image output and presets,
+> scan-to-email, Paperless-ngx upload, automatic printer and scanner discovery, a job
 > log, a usage dashboard with toner history, and page quotas. See [CHANGELOG.md](CHANGELOG.md)
 > and [ROADMAP.md](ROADMAP.md).
 
@@ -24,12 +25,18 @@ protocol code.
 - **Print**: upload a PDF, JPEG, PNG or plain-text file. Choose the printer, copies,
   one- or two-sided, color mode and page range. Platen counts pages itself, sends the job
   to CUPS, and follows it until it completes.
-- **Scan**: scan page by page from the browser with a thumbnail preview. You can rescan or
-  delete pages before finishing. Finishing combines the pages into one PDF (lossless,
-  via `img2pdf`) for download.
+- **Scan** from the glass page by page, or from the **document feeder** (one- or two-sided)
+  until it is empty. Choose the paper size (A4, Letter, Legal, A5 or the whole glass).
+  Before finishing you can **rotate, crop** (drag, or fit to the content), **reorder** (drag
+  or arrows), rescan or delete pages; **blank pages** are detected and can be left out.
+- **Save scans** as one PDF (lossless via `img2pdf` when pages are untouched), or as JPEG
+  or PNG images (a ZIP for several pages), at original quality or as a smaller file.
+- **Scan presets** remember the scanner settings, the file type and where to send it, e.g.
+  "Letters → Paperless, 200 DPI gray". Save one when finishing a scan; admins can share
+  presets with everyone.
 - **Send scans** by email (SMTP, e.g. Gmail) and/or to **Paperless-ngx**, with title, tags,
   correspondent and document type chosen at scan time. Failed deliveries can be retried, and
-  the PDF always stays downloadable.
+  the file always stays downloadable. Paperless receives PDFs.
 - **Office documents** (docx, xlsx, pptx, odt, …) print with the bundled LibreOffice in the
   optional `-office` image.
 - **Users**: local accounts with admin and user roles. Users only see their own jobs.
@@ -245,7 +252,7 @@ One container runs:
 - **SANE** with **sane-airscan** (eSCL/WSD), so most network MFPs work without vendor drivers.
 - **FastAPI** app with Jinja2 + HTMX pages, SQLite in `/data` (Postgres optional), and an
   in-process job runner. Each job runs a list of steps (`app/jobs/steps.py`): print is
-  *convert → count pages → submit → wait*, scan is *build PDF → deliveries*. New features
+  *convert → count pages → submit → wait*, scan is *build output → deliveries*. New features
   are added as new steps.
 
 ### Device discovery
@@ -300,6 +307,19 @@ curl -H "$H" -H 'content-type: application/json' -d '{"email":"me@example.com"}'
      http://localhost:8631/api/scan/$JOB/finish
 curl -H "$H" -o scan.pdf http://localhost:8631/api/jobs/$JOB/file
 ```
+
+More scanning calls:
+
+| Call | What it does |
+|---|---|
+| `POST /api/scan` with `source`, `paper_size` | Use the feeder (`"ADF"`, `"ADF Duplex"`, as listed by `/api/scanners/capabilities`) and a paper size (`a4`, `letter`, `legal`, `a5`) |
+| `POST /api/scan` with `{"preset": 3}` | Start with a saved preset's settings |
+| `POST /api/scan/{id}/feeder` | Scan everything in the feeder; returns the new pages |
+| `POST /api/scan/{id}/pages/{page}/rotate` | `{"degrees": 90}` turns clockwise, `-90` turns left |
+| `POST /api/scan/{id}/pages/{page}/crop` | `{"left": 0, "top": 0, "right": 0.5, "bottom": 0.5}` as fractions of the page, `{"auto": true}` fits the content, `{}` removes the crop |
+| `PUT /api/scan/{id}/pages` | `{"pages": [ids in the new order]}` |
+| `POST /api/scan/{id}/finish` | Also takes `format` (`pdf`, `jpeg`, `png`), `quality` (`null`, `60`, `40`), `skip_blank`, `save_preset` (a name) and `share_preset` |
+| `GET /api/presets`, `DELETE /api/presets/{id}` | List and delete presets |
 
 ## Development
 

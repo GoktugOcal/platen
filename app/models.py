@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+import zlib
 from datetime import datetime, timezone
 from enum import StrEnum
 
@@ -54,6 +55,13 @@ class Job(SQLModel, table=True):
     duplex: str | None = None         # IPP "sides" value
     color_mode: str | None = None     # print: color/monochrome, scan: SANE mode
     dpi: int | None = None
+    # scan only
+    scan_source: str | None = None    # SANE --source value (flatbed, ADF, ADF Duplex, ...)
+    paper_size: str | None = None     # key of PAPER_SIZES; None = the whole scan area
+    output_format: str | None = None  # pdf | jpeg | png (several images become a ZIP)
+    quality: int | None = None        # JPEG quality when re-encoding; None = keep the scan
+    skip_blank: bool = False
+    preset_id: int | None = None
 
     cups_job_id: int | None = None
     error: str | None = None
@@ -157,4 +165,44 @@ class ScanPage(SQLModel, table=True):
     position: int
     path: str
     thumb_path: str
+    rotation: int = 0                 # clockwise degrees: 0, 90, 180, 270
+    crop: str | None = None           # "left,top,right,bottom" as fractions, after rotation
+    blank: bool = False               # detected when scanned
     created_at: datetime = Field(default_factory=utcnow)
+
+    @property
+    def version(self) -> str:
+        """Changes whenever the page image or its edits change (thumbnail cache key)."""
+        return f"{int(self.created_at.timestamp())}-{self.rotation}-{zlib.crc32((self.crop or '').encode())}"
+
+    @property
+    def crop_box(self) -> tuple[float, float, float, float] | None:
+        if not self.crop:
+            return None
+        left, top, right, bottom = (float(v) for v in self.crop.split(","))
+        return left, top, right, bottom
+
+
+class ScanPreset(SQLModel, table=True):
+    """Saved scan settings and destinations. owner "" = shared by an admin with everyone."""
+
+    __tablename__ = "scan_preset"
+
+    id: int | None = Field(default=None, primary_key=True)
+    owner: str = Field(default="", index=True)
+    name: str
+    device: str = ""                  # SANE id; "" = whichever scanner is chosen
+    dpi: int | None = None
+    color_mode: str | None = None
+    scan_source: str | None = None
+    paper_size: str | None = None
+    output_format: str = "pdf"
+    quality: int | None = None
+    skip_blank: bool = False
+    email: str = ""                   # "" = no email delivery
+    paperless: str = ""               # JSON PaperlessRequest; "" = no Paperless delivery
+    created_at: datetime = Field(default_factory=utcnow)
+
+    @property
+    def shared(self) -> bool:
+        return self.owner == ""

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Crop page {{ number }}{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Crop page {{ number }}</h1>
+    <p>Drag over the page to mark the part to keep, or let Platen fit the crop to what is on the page.</p>
+  </div>
+  <div class="page-actions">
+    <a href="/scan/{{ job.id }}" class="btn outline">{{ icon("chevron-left") }}Back to the pages</a>
+  </div>
+</div>
+{% if error %}<p class="error" role="alert">{{ icon("circle-alert") }}<span>{{ error }}</span></p>{% endif %}
+
+<section class="card crop-card">
+  <form method="post" action="/scan/{{ job.id }}/pages/{{ page.id }}/crop">
+    <div class="cropper" data-cropper>
+      <img src="/scan/{{ job.id }}/pages/{{ page.id }}/preview?v={{ page.rotation }}" alt="Page {{ number }}" draggable="false">
+      <div class="crop-box" hidden></div>
+    </div>
+    <input type="hidden" name="left" value="{{ '%.4f' % crop[0] }}">
+    <input type="hidden" name="top" value="{{ '%.4f' % crop[1] }}">
+    <input type="hidden" name="right" value="{{ '%.4f' % crop[2] }}">
+    <input type="hidden" name="bottom" value="{{ '%.4f' % crop[3] }}">
+    <div class="form-actions crop-actions">
+      <button type="submit" name="action" value="apply">{{ icon("crop") }}Apply crop</button>
+      <button type="submit" name="action" value="auto" class="outline">{{ icon("scan") }}Fit to content</button>
+      {% if page.crop %}<button type="submit" name="action" value="reset" class="outline">{{ icon("x") }}Remove crop</button>{% endif %}
+    </div>
+  </form>
+</section>
+{% endblock %}

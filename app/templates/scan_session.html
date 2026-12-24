@@ -1,10 +1,13 @@
 {% extends "base.html" %}
 {% block title %}Scanning{% endblock %}
 {% block content %}
+{% set kind = source_kind(job.scan_source) %}
 <div class="page-header">
   <div>
     <h1>Scanning with {{ job.device_label }}</h1>
-    <p>{{ job.dpi }} DPI · {{ job.color_mode }} · Put a page on the glass and press <em>Scan page</em>. Repeat for each page, then finish.</p>
+    <p>{{ job.dpi }} DPI · {{ job.color_mode }}{% if job.scan_source %} · {{ source_label(job.scan_source) }}{% endif %}{% if job.paper_size in PAPER_SIZES %} · {{ PAPER_SIZES[job.paper_size][0] }}{% endif %}{% if preset %} · preset <strong>{{ preset.name }}</strong>{% endif %}<br>
+      {% if kind == "flatbed" %}Put a page on the glass and press <em>Scan page</em>. Repeat for each page, then finish.
+      {% else %}Put the pages in the feeder and press <em>Scan from feeder</em>. You can add more batches before you finish.{% endif %}</p>
   </div>
   <div class="page-actions">
     <form method="post" action="/scan/{{ job.id }}/discard" data-confirm="Discard all scanned pages?">
@@ -17,37 +20,59 @@
 <div class="cols">
   <section class="card">
     <div class="card-header"><div><h2 class="card-title">Pages</h2>
-      <p class="card-description">Rescan or delete a page before finishing</p></div></div>
+      <p class="card-description">Drag to reorder. Rotate, crop, rescan or delete a page before finishing.</p></div></div>
     {% include "_scan_pages.html" %}
   </section>
 
   <section class="card">
     <div class="card-header"><div><h2 class="card-title">Finish</h2>
-      <p class="card-description">The PDF is always kept for download</p></div></div>
+      <p class="card-description">The file is always kept for download</p></div></div>
     <form method="post" action="/scan/{{ job.id }}/finish" id="finish-form">
+      <div class="grid-2">
+        <label>Save as
+          <select name="format">
+            {% for key, label in OUTPUT_FORMATS.items() %}
+            <option value="{{ key }}" {% if key == finish.format %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>File size
+          <select name="quality">
+            {% for value, label in QUALITY_LEVELS.items() %}
+            <option value="{{ value if value is not none else '' }}" {% if value == finish.quality %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <p class="muted small">Several JPEG or PNG pages are downloaded as one ZIP file.</p>
+      <label>
+        <input type="checkbox" name="skip_blank" value="1" {% if finish.skip_blank %}checked{% endif %}>
+        Leave out blank pages
+      </label>
+
       {% if features.email or features.paperless %}
       <fieldset>
         <legend>Send to</legend>
         {% if features.email %}
         <label>
-          <input type="checkbox" name="deliver_email" value="1" {% if default_email %}checked{% endif %}
+          <input type="checkbox" name="deliver_email" value="1" {% if finish.email %}checked{% endif %}
                  data-reveals="email-field">
           {{ icon("mail") }}Email
         </label>
-        <div id="email-field" {% if not default_email %}hidden{% endif %}>
+        <div id="email-field" {% if not finish.email %}hidden{% endif %}>
           <label><span class="muted">Recipient</span>
-            <input type="email" name="email" value="{{ default_email }}" placeholder="name@example.com">
+            <input type="email" name="email" value="{{ finish.email_to }}" placeholder="name@example.com">
           </label>
         </div>
         {% endif %}
         {% if features.paperless %}
         <label>
-          <input type="checkbox" name="deliver_paperless" value="1" {% if not paperless_ready %}disabled{% endif %}
+          <input type="checkbox" name="deliver_paperless" value="1" {% if not paperless_ready %}disabled{% elif finish.paperless %}checked{% endif %}
                  data-reveals="paperless-box">
-          {{ icon("archive") }}Paperless-ngx
+          {{ icon("archive") }}Paperless-ngx <span class="muted small">(PDF only)</span>
         </label>
         {% if not paperless_ready %}<p class="muted small">Add your API token on the <a href="/account">Account</a> page to enable this.</p>{% endif %}
-        <div id="paperless-box" hidden>
+        <div id="paperless-box" {% if not (paperless_ready and finish.paperless) %}hidden{% endif %}>
           <div hx-get="/scan/{{ job.id }}/paperless-fields" hx-trigger="load" hx-swap="innerHTML">
             <p class="muted" aria-busy="true">Loading tags and correspondents…</p>
           </div>
@@ -55,7 +80,23 @@
         {% endif %}
       </fieldset>
       {% endif %}
-      <button type="submit" style="width:100%">{{ icon("file-text") }}Finish and make PDF</button>
+
+      <fieldset>
+        <legend>Preset</legend>
+        <label>
+          <input type="checkbox" name="save_preset" value="1" data-reveals="preset-box">
+          {{ icon("bookmark") }}Save these settings as a preset
+        </label>
+        <div id="preset-box" hidden>
+          <label><span class="muted">Name</span>
+            <input type="text" name="preset_name" maxlength="60" placeholder="Letters to Paperless">
+          </label>
+          {% if user.is_admin %}
+          <label><input type="checkbox" name="share_preset" value="1">Share with everyone</label>
+          {% endif %}
+        </div>
+      </fieldset>
+      <button type="submit" style="width:100%" data-busy>{{ icon("file-text") }}Finish</button>
     </form>
   </section>
 </div>

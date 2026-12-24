@@ -4,6 +4,26 @@ All notable changes to Platen. Versions follow [semantic versioning](https://sem
 before 1.0, minor versions may change configuration, and upgrades migrate data
 automatically.
 
+## [0.5.0] - 2026-12-24
+
+Scanning depth.
+
+### Added
+- **Document feeder**: choose the glass, the feeder or the two-sided feeder (from the
+  scanner's own sources) and scan the whole stack in one go. Several batches can go into
+  one scan.
+- **Paper size**: A4, Letter, Legal, A5 or the whole scan area; only sizes that fit the
+  scanner are offered.
+- **Page tools**: rotate, crop (drag a box, or fit to the content), reorder (drag, or the
+  arrows on each page) before finishing. Edits are applied once, when the file is made.
+- **Blank pages** are detected when scanned, marked *Blank*, and can be left out.
+- **Output formats**: PDF, JPEG or PNG (several images come as a ZIP), at original quality
+  or as a smaller file. Email sends whichever file was made; Paperless takes PDFs.
+- **Scan presets**: save the scanner settings, output and destinations when finishing a
+  scan, start a scan from a preset with one click. Admins can share presets.
+- API: `source`, `paper_size` and `preset` when starting a scan; `/feeder`, `/rotate`,
+  `/crop`, page order, output options on finish, and `/api/presets`.
+
 ## [0.4.0] - 2026-12-24
 
 Polish and ship: easy to install and to trust.

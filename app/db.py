@@ -16,6 +16,7 @@ from .models import (
     JobStatus,
     Role,
     ScanPage,
+    ScanPreset,
     SchemaVersion,
     SupplySample,
     User,
@@ -36,10 +37,27 @@ def _v03_user_quotas(conn: Connection) -> None:
     })
 
 
+def _v05_scanning(conn: Connection) -> None:
+    _add_columns(conn, "job", {
+        "scan_source": "VARCHAR",
+        "paper_size": "VARCHAR",
+        "output_format": "VARCHAR",
+        "quality": "INTEGER",
+        "skip_blank": "BOOLEAN NOT NULL DEFAULT FALSE",
+        "preset_id": "INTEGER",
+    })
+    _add_columns(conn, "scanpage", {
+        "rotation": "INTEGER NOT NULL DEFAULT 0",
+        "crop": "VARCHAR",
+        "blank": "BOOLEAN NOT NULL DEFAULT FALSE",
+    })
+
+
 # Ordered schema migrations for changes create_all() cannot do (new columns,
 # renames). Index i upgrades version i -> i+1. Tables are created by create_all.
 MIGRATIONS: list[Callable[[Connection], None]] = [
     _v03_user_quotas,   # 0 -> 1 (v0.3)
+    _v05_scanning,      # 1 -> 2 (v0.5)
 ]
 
 
@@ -72,11 +90,13 @@ class Database:
         with Session(self.engine) as s:
             row = s.get(SchemaVersion, 1)
             if row is None:
-                # Fresh database (or v0.1, which had no new columns to add).
-                s.add(SchemaVersion(id=1, version=len(MIGRATIONS)))
+                # Fresh database, or v0.1 (which had no version row). Migrations only add
+                # what is missing, so running them all is a no-op on a fresh database.
+                s.add(SchemaVersion(id=1, version=0))
                 s.commit()
-                return
-            current = row.version
+                current = 0
+            else:
+                current = row.version
         for version in range(current, len(MIGRATIONS)):
             with self.engine.begin() as conn:
                 MIGRATIONS[version](conn)
@@ -187,17 +207,27 @@ class Database:
             page = s.get(ScanPage, page_id)
             return page if page and page.job_id == job_id else None
 
-    def add_page(self, job_id: str, path: str, thumb_path: str) -> ScanPage:
+    def add_page(self, job_id: str, path: str, thumb_path: str, blank: bool = False) -> ScanPage:
         with self._write_lock, self._session() as s:
             last = s.exec(
                 select(func.max(ScanPage.position)).where(ScanPage.job_id == job_id)
             ).one()
-            page = ScanPage(
-                job_id=job_id, position=(last or 0) + 1, path=path, thumb_path=thumb_path
-            )
+            page = ScanPage(job_id=job_id, position=(last or 0) + 1, path=path,
+                            thumb_path=thumb_path, blank=blank)
             s.add(page)
             s.commit()
             return page
+
+    def reorder_pages(self, job_id: str, page_ids: list[str]) -> None:
+        """Set the page order. ``page_ids`` must list every page of the job exactly once."""
+        with self._write_lock, self._session() as s:
+            pages = {p.id: p for p in s.exec(select(ScanPage).where(ScanPage.job_id == job_id))}
+            if sorted(page_ids) != sorted(pages):
+                raise ValueError("the new order must list every page once")
+            for position, page_id in enumerate(page_ids, start=1):
+                pages[page_id].position = position
+                s.add(pages[page_id])
+            s.commit()
 
     def update_page(self, page_id: str, **fields: Any) -> ScanPage:
         return self._update(ScanPage, page_id, fields)
@@ -207,6 +237,30 @@ class Database:
             page = s.get(ScanPage, page_id)
             if page is not None:
                 s.delete(page)
+                s.commit()
+
+    # --- scan presets -------------------------------------------------------
+
+    def list_presets(self, username: str) -> list[ScanPreset]:
+        """The user's own presets and the shared ones, by name."""
+        stmt = select(ScanPreset).where(
+            (ScanPreset.owner == username) | (ScanPreset.owner == "")
+        ).order_by(ScanPreset.name)
+        with self._session() as s:
+            return list(s.exec(stmt))
+
+    def get_preset(self, preset_id: int) -> ScanPreset | None:
+        with self._session() as s:
+            return s.get(ScanPreset, preset_id)
+
+    def add_preset(self, preset: ScanPreset) -> ScanPreset:
+        return self._add(preset)
+
+    def delete_preset(self, preset_id: int) -> None:
+        with self._write_lock, self._session() as s:
+            preset = s.get(ScanPreset, preset_id)
+            if preset is not None:
+                s.delete(preset)
                 s.commit()
 
     # --- users --------------------------------------------------------------

@@ -1,7 +1,7 @@
 """Pipeline steps. Each step does one thing and records its result on the job.
 
 Print:  convert_document -> count_print_pages -> submit_print -> wait_print
-Scan:   build_scan_pdf -> run_deliveries
+Scan:   build_scan_output -> run_deliveries
         (pages are captured interactively before the job is queued)
 
 Future steps (OCR, ...) are added to these lists.
@@ -18,7 +18,8 @@ from ..delivery import EmailError, PaperlessClient, PaperlessError, send_pdf
 from ..devices import PrinterError
 from ..models import Delivery, DeliveryKind, DeliveryStatus, JobStatus, utcnow
 from .. import quotas
-from ..pdf import build_pdf, count_pages, detect_office, detect_type, page_range_count
+from ..imaging import PageImage, build_output
+from ..pdf import count_pages, detect_office, detect_type, page_range_count
 from .runner import JobCancelled, JobContext
 
 log = logging.getLogger(__name__)
@@ -108,13 +109,18 @@ async def wait_print(ctx: JobContext) -> None:
 
 # --- scan --------------------------------------------------------------------
 
-async def build_scan_pdf(ctx: JobContext) -> None:
+async def build_scan_output(ctx: JobContext) -> None:
+    """One PDF, one image or a ZIP of images, with rotation and crop applied."""
     job = ctx.job()
     pages = ctx.db.list_pages(job.id)
+    if job.skip_blank:
+        pages = [p for p in pages if not p.blank]
     if not pages:
         raise ValueError("no pages were scanned")
-    out = ctx.job_dir / f"scan-{job.created_at:%Y%m%d-%H%M%S}.pdf"
-    await asyncio.to_thread(build_pdf, [Path(p.path) for p in pages], out, job.dpi)
+    images = [PageImage(Path(p.path), p.rotation, p.crop_box) for p in pages]
+    stem = ctx.job_dir / f"scan-{job.created_at:%Y%m%d-%H%M%S}"
+    out = await asyncio.to_thread(build_output, images, stem, job.output_format or "pdf",
+                                  job.dpi, job.quality)
     ctx.update(
         file_path=str(out), filename=out.name, file_size=out.stat().st_size, pages=len(pages)
     )
@@ -136,7 +142,7 @@ async def deliver(ctx: JobContext, delivery_id: str) -> Delivery:
     job = ctx.job()
     try:
         if not job.file_path or job.files_purged or not Path(job.file_path).is_file():
-            raise EmailError("The PDF is no longer available")
+            raise EmailError("The scan is no longer available")
         pdf = Path(job.file_path)
         options = json.loads(delivery.options or "{}")
         if delivery.kind == DeliveryKind.EMAIL:
@@ -148,6 +154,8 @@ async def deliver(ctx: JobContext, delivery_id: str) -> Delivery:
             )
             url = None
         elif delivery.kind == DeliveryKind.PAPERLESS:
+            if pdf.suffix != ".pdf":
+                raise PaperlessError("Paperless needs a PDF; this scan was saved as images")
             result, url = await asyncio.to_thread(_paperless_upload, ctx, job.user, pdf, options)
         else:
             raise ValueError(f"unknown delivery kind {delivery.kind}")
@@ -185,7 +193,7 @@ def _paperless_upload(ctx: JobContext, username: str, pdf: Path,
 
 PIPELINES = {
     "print": [convert_document, count_print_pages, submit_print, wait_print],
-    "scan": [build_scan_pdf, run_deliveries],
+    "scan": [build_scan_output, run_deliveries],
 }
 
 RESUME_PRINT = [wait_print]

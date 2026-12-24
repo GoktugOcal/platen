@@ -7,15 +7,20 @@ from .printers import (
     PrinterInfo,
 )
 from .scanners import (
+    PAPER_SIZES,
     FakeScannerBackend,
     SaneScannerBackend,
     ScannerBackend,
     ScannerCaps,
     ScannerError,
     ScannerInfo,
+    ScanOptions,
+    source_kind,
+    source_label,
 )
 
 __all__ = [
+    "PAPER_SIZES",
     "CupsJobState",
     "CupsPrinterBackend",
     "FakePrinterBackend",
@@ -28,4 +33,7 @@ __all__ = [
     "ScannerCaps",
     "ScannerError",
     "ScannerInfo",
+    "ScanOptions",
+    "source_kind",
+    "source_label",
 ]

@@ -335,6 +335,37 @@ meter { width: 6rem; height: .5rem; vertical-align: middle; }
 .page img { width: 100%; height: auto; border-radius: .375rem; border: 1px solid var(--border); background: #fff; display: block; }
 .page figcaption { margin-top: .375rem; font-size: .8125rem; color: var(--muted-foreground); }
 .page .actions { display: flex; gap: .375rem; justify-content: center; margin-top: .375rem; }
+.page[draggable="true"] { cursor: grab; }
+.page.dragging { opacity: .45; outline: 2px dashed var(--ring); }
+.page figcaption { display: flex; align-items: center; justify-content: space-between; gap: .25rem; }
+.page .page-label { display: inline-flex; align-items: center; gap: .125rem; }
+.page .drag-handle { color: var(--muted-foreground); display: inline-flex; }
+.page-badges { display: flex; gap: .25rem; justify-content: center; flex-wrap: wrap; margin-top: .25rem; }
+.page.is-blank img { opacity: .55; }
+.page .actions { flex-wrap: wrap; }
+@media (max-width: 600px) {
+  .pages { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+  .page { padding: .375rem; }
+  .page .actions { gap: .25rem; }
+  .page button.icon-btn.small, .page .btn.icon-btn.small { width: 1.75rem; height: 1.75rem; }
+}
+.presets { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
+.presets li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .5rem; align-items: center;
+              padding: .5rem 0; border-bottom: 1px solid var(--border); }
+.presets li:last-child { border-bottom: 0; }
+.presets form { margin: 0; }
+.presets .preset-start button { max-width: 100%; justify-content: flex-start; }
+.presets .preset-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.presets .preset-summary { grid-column: 1; }
+.presets li > form:last-child { grid-column: 2; grid-row: 1 / span 2; }
+.crop-card { max-width: 46rem; }
+.cropper { position: relative; display: inline-block; max-width: 100%; touch-action: none; user-select: none;
+           cursor: crosshair; line-height: 0; }
+.cropper img { max-width: 100%; max-height: 70vh; border: 1px solid var(--border); border-radius: .375rem; background: #fff; }
+.cropper .crop-box { position: absolute; border: 2px solid var(--primary); box-shadow: 0 0 0 9999px rgb(0 0 0 / .45);
+                     pointer-events: none; }
+.cropper.has-crop { overflow: hidden; border-radius: .375rem; }
+.crop-actions { flex-wrap: wrap; }
 .page-empty { display: grid; place-items: center; gap: .5rem; padding: 2.5rem 1rem; margin-bottom: 1rem;
               border: 1.5px dashed var(--input); border-radius: var(--radius); color: var(--muted-foreground); text-align: center; }
 

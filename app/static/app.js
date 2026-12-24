@@ -78,4 +78,78 @@
       window.history.back();
     }
   });
+
+  // Scan pages: drag a page onto another to move it there.
+  let dragged = null;
+  document.addEventListener("dragstart", (e) => {
+    const page = e.target.closest?.("[data-sortable] [data-page]");
+    if (!page) return;
+    dragged = page;
+    page.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", page.dataset.page);
+  });
+  document.addEventListener("dragover", (e) => {
+    const over = dragged && e.target.closest("[data-sortable] [data-page]");
+    if (!over || over === dragged || over.parentElement !== dragged.parentElement) return;
+    e.preventDefault();
+    const list = [...over.parentElement.children];
+    over.parentElement.insertBefore(dragged, list.indexOf(dragged) < list.indexOf(over) ? over.nextSibling : over);
+  });
+  document.addEventListener("dragend", async () => {
+    if (!dragged) return;
+    const container = dragged.closest("[data-sortable]");
+    dragged.classList.remove("dragging");
+    dragged = null;
+    const body = new URLSearchParams();
+    container.querySelectorAll("[data-page]").forEach((p) => body.append("page", p.dataset.page));
+    const response = await fetch(container.dataset.sortable, { method: "POST", body, credentials: "same-origin" });
+    const target = document.querySelector(container.dataset.sortableTarget);
+    if (response.ok && target) {
+      target.outerHTML = await response.text();
+      const fresh = document.querySelector(container.dataset.sortableTarget);
+      if (fresh && window.htmx) window.htmx.process(fresh);
+    }
+  });
+
+  // Crop tool: drag a rectangle over the preview; the form gets fractions of the page.
+  document.querySelectorAll("[data-cropper]").forEach((cropper) => {
+    const form = cropper.closest("form");
+    const box = cropper.querySelector(".crop-box");
+    const img = cropper.querySelector("img");
+    const field = (name) => form.querySelector(`input[name="${name}"]`);
+    const clamp = (v) => Math.min(Math.max(v, 0), 1);
+    let start = null;
+
+    function show() {
+      const l = +field("left").value, t = +field("top").value, r = +field("right").value, b = +field("bottom").value;
+      const full = l <= 0 && t <= 0 && r >= 1 && b >= 1;
+      box.hidden = full;
+      cropper.classList.toggle("has-crop", !full);
+      Object.assign(box.style, { left: `${l * 100}%`, top: `${t * 100}%`, width: `${(r - l) * 100}%`, height: `${(b - t) * 100}%` });
+    }
+    function point(e) {
+      const rect = img.getBoundingClientRect();
+      return [clamp((e.clientX - rect.left) / rect.width), clamp((e.clientY - rect.top) / rect.height)];
+    }
+    cropper.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      cropper.setPointerCapture(e.pointerId);
+      start = point(e);
+    });
+    cropper.addEventListener("pointermove", (e) => {
+      if (!start) return;
+      const [x, y] = point(e);
+      field("left").value = Math.min(start[0], x).toFixed(4);
+      field("right").value = Math.max(start[0], x).toFixed(4);
+      field("top").value = Math.min(start[1], y).toFixed(4);
+      field("bottom").value = Math.max(start[1], y).toFixed(4);
+      show();
+    });
+    const stop = () => { start = null; };
+    cropper.addEventListener("pointerup", stop);
+    cropper.addEventListener("pointercancel", stop);
+    if (img.complete) show(); else img.addEventListener("load", show);
+  });
 })();

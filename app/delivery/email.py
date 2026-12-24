@@ -1,6 +1,7 @@
 """Scan-to-email over SMTP (standard library only)."""
 from __future__ import annotations
 
+import mimetypes
 import smtplib
 import ssl
 from email.message import EmailMessage
@@ -25,20 +26,23 @@ def build_message(settings: Settings, to: str, pdf: Path, subject: str, body: st
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1] if "@" in sender else None)
     msg.set_content(body)
-    msg.add_attachment(pdf.read_bytes(), maintype="application", subtype="pdf",
+    mime = mimetypes.guess_type(pdf.name)[0] or "application/octet-stream"
+    maintype, subtype = mime.split("/", 1)
+    msg.add_attachment(pdf.read_bytes(), maintype=maintype, subtype=subtype,
                        filename=pdf.name)
     return msg
 
 
 def send_pdf(settings: Settings, to: str, pdf: Path, subject: str, body: str) -> str:
-    """Send ``pdf`` to ``to``. Blocking; run it in a thread. Returns a short result text."""
+    """Send ``pdf`` (or any finished scan file) to ``to``. Blocking; run it in a thread.
+    Returns a short result text."""
     if not settings.smtp_host:
         raise EmailError("Email is not configured (PLATEN_SMTP_HOST)")
     size_mb = pdf.stat().st_size / (1024 * 1024)
     if size_mb > settings.email_max_mb:
         raise EmailError(
-            f"The PDF is {size_mb:.1f} MB, over the {settings.email_max_mb:g} MB email limit. "
-            "Download it instead, or scan at a lower resolution or in gray."
+            f"The file is {size_mb:.1f} MB, over the {settings.email_max_mb:g} MB email limit. "
+            "Download it instead, or choose a smaller file, a lower resolution or gray."
         )
     msg = build_message(settings, to, pdf, subject, body)
     security = settings.smtp_security.lower()

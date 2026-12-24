@@ -6,14 +6,21 @@ Authenticate with the session cookie or ``Authorization: Bearer <api token>``
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import asdict
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from ..models import Delivery, Job, Role, ScanPage, User
-from ..services import DeliveryRequest, PaperlessRequest, ServiceError, Services
+from ..models import Delivery, Job, Role, ScanPage, ScanPreset, User
+from ..services import (
+    DeliveryRequest,
+    OutputRequest,
+    PaperlessRequest,
+    ServiceError,
+    Services,
+)
 
 router = APIRouter(prefix="/api", tags=["api"])
 
@@ -44,8 +51,18 @@ def page_out(job_id: str, page: ScanPage) -> dict:
         "id": page.id,
         "position": page.position,
         "created_at": page.created_at.isoformat(),
-        "thumbnail_url": f"/scan/{job_id}/pages/{page.id}/thumb",
+        "rotation": page.rotation,
+        "crop": list(page.crop_box) if page.crop_box else None,
+        "blank": page.blank,
+        "thumbnail_url": f"/scan/{job_id}/pages/{page.id}/thumb?v={page.version}",
     }
+
+
+def preset_out(preset: ScanPreset) -> dict:
+    data = preset.model_dump(mode="json", exclude={"paperless"})
+    data["shared"] = preset.shared
+    data["paperless"] = json.loads(preset.paperless) if preset.paperless else None
+    return data
 
 
 def user_out(user: User) -> dict:
@@ -147,7 +164,7 @@ async def scanners(request: Request, refresh: bool = False):
 async def scanner_capabilities(request: Request, device: str):
     svc = _svc(request)
     await svc.get_scanner(device)
-    return asdict(await svc.scanner_caps(device))
+    return (await svc.scanner_caps(device)).to_dict()
 
 
 # --- statistics ----------------------------------------------------------------
@@ -229,9 +246,12 @@ async def print_file(
 # --- scan ----------------------------------------------------------------------
 
 class ScanStart(BaseModel):
-    scanner: str
+    scanner: str | None = None        # required unless a preset is given
     dpi: int | None = None
     mode: str | None = None
+    source: str | None = None         # one of the scanner's sources; default: the glass
+    paper_size: str | None = None     # a4 | letter | legal | a5; default: whole scan area
+    preset: int | None = None         # start with a saved preset's settings
 
 
 class PaperlessOptions(BaseModel):
@@ -244,15 +264,40 @@ class PaperlessOptions(BaseModel):
 class ScanFinish(BaseModel):
     email: str | None = None
     paperless: PaperlessOptions | None = None
+    format: str = "pdf"               # pdf | jpeg | png
+    quality: int | None = None        # None = original, 60, 40
+    skip_blank: bool = False
+    save_preset: str | None = None    # name: also save these settings as a preset
+    share_preset: bool = False        # admins: share the new preset with everyone
+
+
+class Rotate(BaseModel):
+    degrees: int = 90                 # clockwise; -90 turns left
+
+
+class Crop(BaseModel):
+    left: float | None = None         # fractions of the (rotated) page, 0..1
+    top: float | None = None
+    right: float | None = None
+    bottom: float | None = None
+    auto: bool = False                # fit to the content instead
+
+
+class PageOrder(BaseModel):
+    pages: list[str]
 
 
 @router.post("/scan", status_code=201)
 async def start_scan(request: Request, body: ScanStart):
-    svc = _svc(request)
+    svc, user = _svc(request), _user(request)
+    if body.preset is not None:
+        return job_out(await svc.start_from_preset(user, body.preset, body.scanner))
+    if not body.scanner:
+        raise ServiceError("Give a scanner or a preset")
     caps = await svc.scanner_caps((await svc.get_scanner(body.scanner)).id)
     job = await svc.create_scan_session(
-        _user(request), body.scanner, body.dpi or caps.default_resolution(),
-        body.mode or caps.default_mode(),
+        user, body.scanner, body.dpi or caps.default_resolution(),
+        body.mode or caps.default_mode(), body.source, body.paper_size,
     )
     return job_out(job)
 
@@ -266,7 +311,40 @@ async def scan_pages(request: Request, job_id: str):
 
 @router.post("/scan/{job_id}/pages", status_code=201)
 async def scan_page(request: Request, job_id: str):
+    """Scan one page (the glass, or one sheet from a one-sided feeder)."""
     return page_out(job_id, await _svc(request).scan_page(job_id, _user(request)))
+
+
+@router.post("/scan/{job_id}/feeder", status_code=201)
+async def scan_feeder(request: Request, job_id: str):
+    """Scan everything in the document feeder. Returns the new pages."""
+    pages = await _svc(request).scan_feeder(job_id, _user(request))
+    return [page_out(job_id, p) for p in pages]
+
+
+@router.put("/scan/{job_id}/pages")
+async def order_pages(request: Request, job_id: str, body: PageOrder):
+    svc, user = _svc(request), _user(request)
+    svc.reorder_pages(job_id, user, body.pages)
+    return [page_out(job_id, p) for p in svc.db.list_pages(job_id)]
+
+
+@router.post("/scan/{job_id}/pages/{page_id}/rotate")
+async def rotate_page(request: Request, job_id: str, page_id: str, body: Rotate | None = None):
+    page = await _svc(request).rotate_page(job_id, page_id, _user(request),
+                                           (body or Rotate()).degrees)
+    return page_out(job_id, page)
+
+
+@router.post("/scan/{job_id}/pages/{page_id}/crop")
+async def crop_page(request: Request, job_id: str, page_id: str, body: Crop):
+    """Set the crop box, fit it to the content (auto), or remove it (no values)."""
+    box = (body.left, body.top, body.right, body.bottom)
+    if any(v is None for v in box) and any(v is not None for v in box):
+        raise ServiceError("Give all four of left, top, right and bottom, or none")
+    crop = None if box[0] is None else box
+    page = await _svc(request).crop_page(job_id, page_id, _user(request), crop, body.auto)
+    return page_out(job_id, page)
 
 
 @router.delete("/scan/{job_id}/pages/{page_id}", status_code=204)
@@ -281,7 +359,21 @@ async def finish_scan(request: Request, job_id: str, body: ScanFinish | None = N
         email=body.email,
         paperless=PaperlessRequest(**body.paperless.model_dump()) if body.paperless else None,
     )
-    return job_out(await _svc(request).finish_scan(job_id, _user(request), req))
+    output = OutputRequest(body.format, body.quality, body.skip_blank)
+    return job_out(await _svc(request).finish_scan(job_id, _user(request), req, output,
+                                                   body.save_preset, body.share_preset))
+
+
+# --- scan presets ----------------------------------------------------------------
+
+@router.get("/presets")
+async def presets(request: Request):
+    return [preset_out(p) for p in _svc(request).list_presets(_user(request))]
+
+
+@router.delete("/presets/{preset_id}", status_code=204)
+async def delete_preset(request: Request, preset_id: int):
+    _svc(request).delete_preset(preset_id, _user(request))
 
 
 @router.get("/paperless/metadata")

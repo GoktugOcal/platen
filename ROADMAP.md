@@ -26,20 +26,22 @@ Effort: **S** about a day, **M** a few days, **L** a week or more.
 | v0.2 | Local users and roles, scan-to-email, Paperless-ngx, Office files via Gotenberg, optional Postgres |
 | v0.3 | Statistics dashboard, toner history, page quotas, remote access through any proxy or tunnel, Apache-2.0 |
 | v0.4 | New UI, own mDNS discovery, published multi-arch images and CI, LibreOffice inside Platen, security hardening, demo compose |
+| v0.5 | Document feeder (one- and two-sided), paper size, rotate/crop/reorder, blank-page removal, PDF/JPEG/PNG/ZIP output, scan presets |
 
 ## v0.5: Scanning depth
-Goal: match scanservjs on scanning while keeping Platen's routing.
+Goal: match scanservjs on scanning while keeping Platen's routing. **Status: released in
+v0.5.0.**
 
-| Item | Effort | Notes |
+| Item | Status | Notes |
 |---|---|---|
-| Source selection: flatbed / feeder / two-sided feeder, from the scanner's own options | S | today `--source` is never passed |
-| Feeder batch: scan until the feeder is empty (`scanimage --batch`) | M | |
-| Page tools: rotate, reorder (drag), delete, simple crop | M | Pillow, server-side |
-| Paper size: A4 / Letter / Legal / full glass | S | today it always scans the full glass |
-| Output: PDF, JPEG, PNG, ZIP of images; quality and compression slider | S | |
-| Blank-page removal (option) | S | from the original design doc |
-| Scan presets, e.g. "Letter → Paperless, 200 DPI gray" | M | per user, plus shared admin presets |
-| Same page tools in the API | S | |
+| Source selection: flatbed / feeder / two-sided feeder, from the scanner's own options | Done | |
+| Feeder batch: scan until the feeder is empty (`scanimage --batch`) | Done | tested with the simulated scanner; needs a real feeder |
+| Page tools: rotate, reorder (drag and arrows), delete, crop (drag or fit to content) | Done | edits are applied once, when the file is made |
+| Paper size: A4 / Letter / Legal / A5 / whole glass | Done | only sizes that fit the scanner are offered |
+| Output: PDF, JPEG, PNG, ZIP of images; original / smaller / smallest file | Done | three levels instead of a slider |
+| Blank-page detection and removal (option) | Done | pages are marked *Blank* before finishing |
+| Scan presets, e.g. "Letter → Paperless, 200 DPI gray" | Done | per user, plus shared admin presets |
+| Same page tools in the API | Done | |
 
 ## v0.6: Printing depth
 Goal: match cups-web on printing.
